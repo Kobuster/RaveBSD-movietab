@@ -399,8 +399,12 @@ async function finishTorrent(j, t) {
         if (!st) throw new Error(`RaveBSD cannot see qBittorrent's files at ${src}. Check the folder mapping in the admin panel, under qBittorrent.`);
         const files = st.isDirectory() ? listFiles(src).map(f => f.abs) : [src];
         j.originalName = path.basename(src);
-        await fileIt(j, files, { copy: true, srcRoot: st.isDirectory() ? src : '' });
-        if (settings.qbit.onFinish === 'move') await qbit.removeTorrent(j.hash, true).catch(() => {});
+        // "Move": the files are moved, not copied. With downloads and shelves on one mount (one parent folder mounted
+        // into the container) that is an instant rename, so a torrent never needs its size twice. qBittorrent then
+        // drops the torrent and whatever files were not taken (a sample, an .nfo).
+        const move = settings.qbit.onFinish === 'move';
+        await fileIt(j, files, { copy: !move, srcRoot: st.isDirectory() ? src : '' });
+        if (move) await qbit.removeTorrent(j.hash, true).catch(() => {});
         forgetTorrent(j.hash).catch(() => {});
     } catch (e) { fail(j, e.message); }
 }
@@ -483,7 +487,7 @@ export async function fileIt(j, files, { copy = false, srcRoot = '' } = {}) {
             else if (/^https?:\/\//.test(j.coverUrl || '')) await saveCover(j.coverUrl, path.join(building, 'cover.jpg')).catch(() => {});
             if (exists(folder)) await fsp.rm(folder, { recursive: true, force: true }); // "Replace it"
             await fsp.rename(building, folder);
-        } catch (e) { await fsp.rm(building, { recursive: true, force: true }); throw e; }
+        } catch (e) { await dropBuilding(building, j, copy, e); }
         finally { filing.delete(folder); }
         j.format = (audio[0].match(/\.([a-z0-9]+)$/i)[1] || '').toLowerCase();
         mainPath = folder;
@@ -520,11 +524,18 @@ async function fileFolder(j, files, srcRoot, copy) {
         }
         if (exists(folder)) await fsp.rm(folder, { recursive: true, force: true }); // "Replace it"
         await fsp.rename(building, folder);
-    } catch (e) { await fsp.rm(building, { recursive: true, force: true }); throw e; }
+    } catch (e) { await dropBuilding(building, j, copy, e); }
     finally { filing.delete(folder); }
     j.format = (path.extname(biggest).slice(1) || j.format || 'folder').toLowerCase();
     j.tracks = files.length;
     return finish(j, { path: folder, size, tracks: files.length });
+}
+
+// A folder that failed half-way. Copies are thrown away (the originals are still there). Files moved out of a
+// torrent's download are not: their originals are gone, so they stay where they are and the error says where.
+async function dropBuilding(building, j, copy, e) {
+    if (copy || j.how !== 'qbit') { await fsp.rm(building, { recursive: true, force: true }); throw e; }
+    throw new Error(`${e.message}. The files moved so far are in ${building}`);
 }
 
 // The result's cover next to an audiobook's tracks, for players that show folder art. At most 5 MB.

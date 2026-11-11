@@ -144,6 +144,15 @@ const { checkScraper, refreshScrapers, listScrapers, scraperProblems, getScraper
     await jobs.fileIt({ id: 'g1', kind: 'game', title: 'Beneath a Steel Sky', author: '', year: '1994', format: '', how: 'qbit', owners: [] }, [path.join(g, 'setup.exe'), path.join(g, 'data.bin')], { copy: true, srcRoot: g });
     assert.deepEqual(fs.readdirSync(path.join(settings.shelves.gameDir, 'Beneath a Steel Sky (1994)')).sort(), ['data.bin', 'setup.exe'], 'a game keeps all its files');
     assert.equal(jobs.shelfBytes().game, 500);
+    // "Move": the torrent's files are renamed into place, the download folder is left empty, nothing is copied.
+    const mv = path.join(root, 'incoming', 'Cairn.GOG');
+    fs.mkdirSync(path.join(mv, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(mv, 'fg-01.bin'), 'x'.repeat(300)); fs.writeFileSync(path.join(mv, 'sub', 'fg-02.bin'), 'x'.repeat(200));
+    const ino = fs.statSync(path.join(mv, 'fg-01.bin')).ino;
+    await jobs.fileIt({ id: 'g2', kind: 'game', title: 'Cairn', author: '', year: '', format: '', how: 'qbit', owners: [] }, [path.join(mv, 'fg-01.bin'), path.join(mv, 'sub', 'fg-02.bin')], { copy: false, srcRoot: mv });
+    const cairn = path.join(settings.shelves.gameDir, 'Cairn');
+    assert.equal(fs.statSync(path.join(cairn, 'fg-01.bin')).ino, ino, 'moved by rename: the same file, no copy');
+    assert.ok(fs.existsSync(path.join(cairn, 'sub', 'fg-02.bin')) && !fs.existsSync(path.join(mv, 'fg-01.bin')), 'originals gone');
     await jobs.deleteItems([item.id], { role: 'admin' });
     assert.ok(!fs.existsSync(folder), 'deleting it removes the film folder');
     console.log('filing a movie: ok');
