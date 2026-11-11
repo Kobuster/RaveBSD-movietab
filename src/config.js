@@ -94,7 +94,8 @@ export const DEFAULTS = {
     vpn: { enabled: false, stopOnDrop: true, tellOnDrop: true, controlUrl: 'http://localhost:8000', apiKey: '' },
     system: { badges: true },
     // general: run qBittorrent search plugins that only list "all" (general torrent search) in every kind of search.
-    sources: { off: [], slum: true, general: false },
+    // tabs: the tabs you gave a qBittorrent plugin by hand, { id: [modes] }; a plugin not listed uses its categories.
+    sources: { off: [], slum: true, general: false, tabs: {} },
     justLinks: Object.fromEntries(MODES.map(m => [m, toLinks(DEFAULT_LINKS[m] || [])])),
 };
 // Allowed values for the keys that are a choice.
@@ -208,6 +209,8 @@ export function patchSettings(patch) {
         if (name === 'visitors.totalMB') v = Math.min(1e8, Math.max(1, Math.round(v)));
         if (name === 'sources.off') v = v.filter(x => typeof x === 'string').slice(0, 200);
         if (name === 'searching.hidden') v = [...new Set(v.filter(x => MODES.includes(x)))];
+        if (name === 'sources.tabs') v = Object.fromEntries(Object.entries(v).filter(([id, list]) => /^[a-z][a-z0-9]{1,30}$/.test(id) && Array.isArray(list))
+            .slice(0, 300).map(([id, list]) => [id, [...new Set(list.filter(x => MODES.includes(x)))]]));
         if (name.startsWith('justLinks.')) v = v.filter(l => l && typeof l.name === 'string' && /^https?:\/\/[^\s]+$/i.test(l.url || '') && l.url.includes('{q}'))
             .slice(0, 100).map(l => ({ name: l.name.trim().slice(0, 60), url: l.url.trim().slice(0, 1000) }));
         if (JSON.stringify(target[key]) === JSON.stringify(v)) return;

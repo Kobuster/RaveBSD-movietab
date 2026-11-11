@@ -20,7 +20,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream';
 import core, { setUserAgentMode, setCreds, annasStatus, annasVerifyUrl, annasPageState, annasRecheck, zlibStatus, zlibVerifyUrl, zlibPageState, zlibRecheck, mobilismStatus,
-    setResultDecorator, setSourcesOff, setGeneralSearch, setSearchGate, sourceHealth, getResult, currentUA } from './sources.js';
+    setResultDecorator, setSourcesOff, setGeneralSearch, setPluginTabs, setSearchGate, sourceHealth, getResult, currentUA } from './sources.js';
 import { setProfileDir, ensureBrowser, browserAvailable, restartBrowser, startVerification, verificationFrame, verificationHtml, verificationInput, stopVerification, reloadVerification, browserSandboxed } from './browser.js';
 import { DATA, settings, saveSettings, patchSettings, publicSettings, isPublic, publicForced, accessMode, statsFor, clearStats, stats, restoreStats } from './config.js';
 import * as auth from './auth.js';
@@ -63,6 +63,7 @@ function applySettings() {
     setUserAgentMode(settings.userAgentMode);
     setSourcesOff(settings.sources.off);
     setGeneralSearch(settings.sources.general);
+    setPluginTabs(settings.sources.tabs);
     applyCreds();
 }
 applySettings();
@@ -103,7 +104,8 @@ async function libraryStatus() {
         if (l.id === 'annas' && state !== 'off' && annas.needsVerify) state = 'needsHuman';
         if (l.id === 'zlibrary' && state !== 'off') state = zlib.needsVerify ? 'needsHuman' : zlib.error && zlibLogin ? 'error' : zlibLogin ? state : 'guest';
         if (l.id === 'mobilism') state = !mobLogin ? 'off' : mob.error ? 'error' : off.has('mobilism') ? 'off' : state;
-        return { ...l, state, ms: h ? h.ms : null };
+        // Why it failed last time (qBittorrent plugins say: a missing package, a site that refused, a time-out).
+        return { ...l, state, ms: h ? h.ms : null, error: state === 'error' || state === 'slow' ? (h && h.error) || '' : '', ...(l.qbt ? { tabs: settings.sources.tabs[l.id] || null } : {}) };
     });
     return {
         list,

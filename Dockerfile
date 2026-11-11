@@ -14,8 +14,9 @@ RUN if [ "$WITH_BROWSER" = "1" ]; then \
     fi
 
 # Python 3 runs qBittorrent search plugins dropped into /scrapers/qbt (src/qbtplugins.js). Plugins only need the
-# standard library and qBittorrent's helper files, which ship in src/nova.
-RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
+# standard library and qBittorrent's helper files, which ship in src/nova. ca-certificates: Node carries its own
+# certificate list, Python uses the system's, and the slim image has none (every HTTPS request failed without it).
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
 
 COPY src ./src
 COPY public ./public

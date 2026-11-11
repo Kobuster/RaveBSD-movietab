@@ -628,3 +628,9 @@ pre.code { margin: 0; padding: 14px 16px; border-radius: 14px; background: #0807
 /* Settings > Searching: which tabs the dropdown offers. */
 .tabgrid { display: flex; flex-wrap: wrap; gap: 10px 22px; margin-top: 12px; }
 .tabsw { display: inline-flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; }
+/* Libraries: the tabs a qBittorrent plugin runs in, and why a library failed last time. */
+.ptabs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.ptab { height: 28px; padding: 0 10px; border: 1px solid rgba(255,255,255,0.28); border-radius: 14px; background: transparent; color: var(--text2); font: 600 12px var(--sans); }
+.ptab[aria-pressed="true"] { background: var(--paper); border-color: var(--paper); color: var(--ink); }
+.liberr { font-size: 13px; color: #FFB4A2; overflow-wrap: anywhere; }
+.linkbtn { border: 0; padding: 0; background: none; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }

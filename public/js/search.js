@@ -220,7 +220,7 @@ function searchAgain(q, adv) {
 // shows the progress in its heading and fills in as libraries answer.
 async function startSearch(q, adv, fromDiscover) {
     const seq = ++S.seq;
-    Object.assign(S, { q, adv, results: [], patches: {}, sources: [], answered: [], status: {}, searching: true, finished: false, error: '', sel: '', picked: '', page: 0, listN: 0, resolved: 0, toResolve: 0 });
+    Object.assign(S, { q, adv, results: [], patches: {}, sources: [], slow: [], answered: [], status: {}, searching: true, finished: false, shown: false, error: '', sel: '', picked: '', page: 0, listN: 0, resolved: 0, toResolve: 0 });
     resolveQueue.length = 0;
     resetFilters();
     if (fromDiscover) toggleAdv(false);
@@ -258,24 +258,39 @@ async function startSearch(q, adv, fromDiscover) {
     }
     if (seq !== S.seq) return;
     S.searching = false; S.finished = true;
-    if (flow) flow.allIn(); else { refreshResults(); preloadCovers(S.results.slice(0, 80).filter(r => r.coverUrl)); }
+    if (flow && !flow.ended()) flow.allIn(); else { refreshResults(); preloadCovers(S.results.slice(0, 80).filter(r => r.coverUrl)); }
 }
 
+// Once the results are on screen, the flow is over and later answers (qBittorrent plugins run up to 2 minutes)
+// redraw the page instead.
+const tick = flow => { if (flow && !flow.ended()) flow.progress(); else refreshSoon(); };
 function onEvent(ev, flow) {
-    if (ev.sources) { Object.assign(LIBS, ev.labels || {}); S.sources = ev.sources; if (flow) flow.progress(); return; }
+    if (ev.sources) { Object.assign(LIBS, ev.labels || {}); S.sources = ev.sources; S.slow = ev.slow || []; if (flow) flow.progress(); return; }
+    if (ev.partial) { setResults(ev.results); tick(flow); return; } // a plugin's rows so far, it is still running
     if (ev.done) {
         if (!S.answered.includes(ev.done)) S.answered.push(ev.done);
         S.status[ev.done] = ev.status;
         setResults(ev.results);
-        if (flow) flow.progress(); else refreshSoon();
+        tick(flow);
         return;
     }
-    if (ev.final) { setResults(ev.final.results); S.answered = S.sources.slice(); if (flow) flow.progress(); return; }
+    if (ev.final) { setResults(ev.final.results); S.answered = S.sources.slice(); tick(flow); return; }
     if (ev.error) S.error = ev.error;
 }
+// Every source but the slow plugins has answered.
+const quickIn = () => S.sources.every(s => S.slow.includes(s) || S.answered.includes(s));
 
 function setResults(list) {
-    S.results = (list || []).map(r => Object.assign(r, S.patches[r.id] || {}));
+    list = list || [];
+    // After the quick libraries are in, what you are looking at keeps its order: later results (plugins) are added
+    // after it instead of reshuffling the list.
+    if (S.shown && S.results.length) {
+        const pos = new Map(S.results.map((r, i) => [r.id, i]));
+        const kept = list.filter(r => pos.has(r.id)).sort((a, b) => pos.get(a.id) - pos.get(b.id));
+        list = [...kept, ...list.filter(r => !pos.has(r.id))];
+    }
+    S.results = list.map(r => Object.assign(r, S.patches[r.id] || {}));
+    if (!S.shown && S.sources.length && quickIn()) S.shown = true;
     // Until a book is picked by hand, the selection follows the best match as results stream in.
     if (S.sel !== S.picked || !S.results.some(r => r.id === S.sel)) S.sel = '';
     for (const r of S.results) if (r.linkType === 'pending' && !S.patches[r.id] && !resolveQueue.includes(r.id) && !resolving.has(r.id)) { resolveQueue.push(r.id); S.toResolve++; }
@@ -338,9 +353,13 @@ function discoverFlow(seq) {
         const done = S.answered.length;
         if (n) label.textContent = next ? (phone ? `${LIBS[next] || next}…  ${Math.min(done + 1, n)} of ${n}` : `Asking ${LIBS[next] || next}…   ${Math.min(done + 1, n)} of ${n}`) : `${n} of ${n}`;
         if (n) setFill(done / n * 85);
-        // Stop waiting for slow libraries once most have answered and there is something to show.
+        // Stop waiting for slow libraries once most have answered and there is something to show. qBittorrent
+        // plugins are not waited for: their results keep arriving on the results page.
+        const quick = S.sources.filter(s => !S.slow.includes(s)), quickDone = quick.filter(s => S.answered.includes(s)).length;
+        const waited = Date.now() - started;
         if (done >= n && n) allInResolve();
-        else if (S.results.length && done / n >= 0.6 && Date.now() - started > 9000) allInResolve();
+        else if (S.results.length && done / n >= 0.6 && waited > 9000) allInResolve();
+        else if (n && S.slow.length && quickDone >= quick.length && (S.results.length || waited > 15000)) allInResolve();
     };
     const slowTimer = setInterval(progress, 1000);
     // Whatever state the animation reached, end on the results page with nothing left over.
@@ -457,7 +476,7 @@ function discoverFlow(seq) {
     };
     // If a step threw while Discover is still showing, finish straight onto the results.
     run().catch(() => {}).finally(() => { if (seq === S.seq && document.body.contains(wrap)) done(true); });
-    return { progress, allIn: () => { allInResolve(); } };
+    return { progress, allIn: () => { allInResolve(); }, ended: () => ended };
 }
 
 // Covers come through /cover; loading them (and their colours) early means the shelf opens complete.
@@ -619,7 +638,9 @@ function heading(list) {
     else title = `${n} result${n === 1 ? '' : 's'} for <span class="serif" style="color:${qcol}">“${esc(S.q)}”</span>`;
     const pending = S.toResolve - S.resolved;
     const parts = [];
-    if (total && answered < total) parts.push(`${answered} of ${total} libraries answered`);
+    const left = S.sources.filter(x => !S.answered.includes(x));
+    if (left.length && left.every(x => S.slow.includes(x))) parts.push(`${left.length} torrent plugin${left.length === 1 ? '' : 's'} still searching`);
+    else if (total && answered < total) parts.push(`${answered} of ${total} libraries answered`);
     if (audio && !(total && answered < total)) {
         const bySrc = {};
         for (const r of S.results) bySrc[srcName(r.source)] = (bySrc[srcName(r.source)] || 0) + 1;
@@ -628,7 +649,7 @@ function heading(list) {
     if (S.toResolve && pending > 0) parts.push(`finding direct links ${S.resolved}/${S.toResolve}`);
     // Libraries that ran out of time or failed are named, so a thin result list has an explanation.
     const missed = Object.entries(S.status).filter(([, st]) => st === 'timeout' || st === 'error').map(([k]) => LIBS[k] || k);
-    if (missed.length && !S.searching) parts.push(`${missed.join(', ')} did not answer in time`);
+    if (missed.length && !S.searching) parts.push(`${missed.join(', ')} failed or ran out of time`);
     const progress = total ? (answered / total) * (S.toResolve ? 0.5 + 0.5 * S.resolved / S.toResolve : 1) : 0;
     const busy = (total && answered < total) || pending > 0 || S.searching;
     if (n && list.length < n) parts.push(`${list.length} shown`);

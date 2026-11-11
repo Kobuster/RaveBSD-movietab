@@ -33,6 +33,7 @@
 import { browserGet, browserFetch, browserAvailable, verifyWindowOpen } from './browser.js';
 import { slumOrder } from './slum.js';
 import { refreshScrapers, scrapersFor, getScraper } from './scrapers.js';
+import { LONG_MS } from './qbtplugins.js';
 import { modeFrom } from './kinds.js';
 import { storedTorrent } from './torrentfile.js';
 
@@ -1679,8 +1680,11 @@ export function normalizeScraped(s, list) {
         });
     });
 }
-function runScraper(s, q, mode) {
-    return Promise.resolve().then(() => s.search(q, scraperCtx(s, mode))).then(list => normalizeScraped(s, list), e => {
+// extra: { timeLimit, partial } for qBittorrent plugins on the page (see runFullSearch).
+function runScraper(s, q, mode, extra) {
+    const ctx = Object.assign(scraperCtx(s, mode), extra || {});
+    if (extra && extra.partial) ctx.partial = list => extra.partial(normalizeScraped(s, list));
+    return Promise.resolve().then(() => s.search(q, ctx)).then(list => normalizeScraped(s, list), e => {
         console.warn(`[${s.id}] search failed: ${(e && e.message) || e}`);
         throw e;
     });
@@ -1712,6 +1716,11 @@ export const setSourcesOff = list => { sourcesOff = new Set(list || []); };
 // "Include general torrent search": qBittorrent plugins that only list "all" join every search.
 let generalSearch = false;
 export const setGeneralSearch = on => { generalSearch = !!on; };
+// Tabs you assigned to a plugin by hand (Libraries): { id: [modes] }. They replace its categories and the switch above.
+let pluginTabs = {};
+export const setPluginTabs = map => { pluginTabs = map && typeof map === 'object' ? map : {}; };
+const scrapersIn = mode => [...scrapersFor(mode, { general: generalSearch }).filter(s => !(s.qbt && pluginTabs[s.id])),
+    ...Object.keys(pluginTabs).map(getScraper).filter(s => s && s.qbt && pluginTabs[s.id].includes(mode))];
 // While the VPN tunnel is down (and Settings say to stop), searches answer with this message instead.
 let searchBlocked = () => '';
 export const setSearchGate = fn => { searchBlocked = fn; };
@@ -1785,6 +1794,8 @@ function mergeAndRank(all, query, mode, opts) {
     all.forEach(r => {
         r._score = scoreResult(r, query);
         r._band = isbn ? 3 : relevanceBand(r, query);
+        // A torrent also matches by its own release name (the title read from it can come out short).
+        if (!isbn && r.release && r._band < 3) r._band = Math.max(r._band, Math.min(3, relevanceBand({ ...r, title: r.release }, query)));
         // With the author's name in the search, the title is judged against the rest of it.
         const p = r._band === 3 ? (opts && opts.title ? fold(opts.title) : withoutAuthor(r, query)) || phrase : phrase;
         // The search as a whole phrase in the title beats having all the words scattered about.
@@ -1886,14 +1897,18 @@ async function runFullSearch(query, mode, resolveTopN, env, onProgress, opts) {
     add('audiobookbay', audio, q => searchAudiobookBay(q));
     add('librivox', audio, q => searchLibriVox(q, mode));
     add('audiobooksbee', audio, q => searchAudiobooksBee(q));
-    const scrapers = scrapersFor(mode, { general: generalSearch });
-    for (const s of scrapers) add(s.id, true, q => runScraper(s, q, mode));
+    const scrapers = scrapersIn(mode);
+    const streaming = !!onProgress;
+    // qBittorrent plugins are slow, like qBittorrent's own search. On the page they get LONG_MS and their rows show
+    // as they come (partial events); everything else keeps the usual deadline.
+    const slow = new Set(scrapers.filter(s => s.slow).map(s => s.id));
+    const partials = {};
+    for (const s of scrapers) add(s.id, true, q => runScraper(s, q, mode, streaming && s.slow ? { timeLimit: LONG_MS, partial: rows => partials[s.id] && partials[s.id](rows) } : undefined));
     // The page knows the built-in libraries' names; drop-in ones are named here.
     const labels = Object.fromEntries(scrapers.map(s => [s.id, s.name]));
 
     // Streaming callers (the page) get results as each source finishes and ask for direct links
     // afterwards through /resolve. Plain callers (the JSON API) wait for direct links before the reply.
-    const streaming = !!onProgress;
     const norm = (name, v) => name === 'audiobookbay' ? mapAbbResults(v) : name === 'audiobooksbee' ? mapAudiobooksBeeResults(v) : v;
     const got = {};
     let finished = false;
@@ -1908,27 +1923,40 @@ async function runFullSearch(query, mode, resolveTopN, env, onProgress, opts) {
     const resolveJobs = [];
     const resolveSoon = (name, v) => { if (!streaming && v.length && RESOLVERS[name]) resolveJobs.push(RESOLVERS[name](v).catch(() => {})); };
 
-    if (onProgress) onProgress({ sources: jobs.map(j => j.name), labels });
-    const settled = await Promise.allSettled(jobs.map(j => {
+    if (onProgress) onProgress({ sources: jobs.map(j => j.name), labels, slow: jobs.filter(j => slow.has(j.name)).map(j => j.name) });
+    const watched = jobs.map(j => {
         let reported = false;
-        const report = (v, count, status) => {
+        const isSlow = streaming && slow.has(j.name);
+        // A running plugin's rows so far (the final answer replaces them).
+        partials[j.name] = rows => {
+            if (reported || finished || !rows.length) return;
+            got[j.name] = rows;
+            onProgress({ partial: j.name, count: rows.length, results: snapshot() });
+        };
+        const report = (v, count, status, error) => {
             if (reported) return;
             reported = true;
-            sourceHealth[j.name] = { status, at: Date.now(), ms: Date.now() - started };
+            sourceHealth[j.name] = { status, at: Date.now(), ms: Date.now() - started, ...(error ? { error: String(error).slice(0, 300) } : {}) };
             if (!streaming || finished) return;
-            got[j.name] = norm(j.name, v);
-            onProgress({ done: j.name, count, status, results: snapshot() });
+            // A plugin stopped for time keeps the rows it showed.
+            if (status !== 'timeout' || !got[j.name]) got[j.name] = norm(j.name, v);
+            onProgress({ done: j.name, count: (got[j.name] || []).length, status, results: snapshot() });
         };
-        j.run.then(v => report(v, v.length, v.unavailable ? 'unavailable' : 'ok'), () => report([], 0, 'error'));
-        return withDeadline(j.run, SEARCH_DEADLINE_MS, []).then(v => { report([], 0, 'timeout'); resolveSoon(j.name, v); return v; });
-    }));
+        j.run.then(v => report(v, v.length, v.unavailable ? 'unavailable' : 'ok'), e => report([], 0, e && e.timeout ? 'timeout' : 'error', e && e.message));
+        return withDeadline(j.run, isSlow ? LONG_MS + 5e3 : SEARCH_DEADLINE_MS, null).then(v => {
+            if (v === null) { report([], 0, 'timeout', 'no answer in time'); v = got[j.name] || []; }
+            resolveSoon(j.name, v); return v;
+        });
+    });
     const byName = {};
-    jobs.forEach((j, i) => { byName[j.name] = settled[i].status === 'fulfilled' ? settled[i].value : []; });
+    // The quick sources first: the second try with title words below does not wait for the plugins.
+    const quick = jobs.map((j, i) => [j, i]).filter(([j]) => !(streaming && slow.has(j.name)));
+    (await Promise.allSettled(quick.map(([, i]) => watched[i]))).forEach((st, k) => { byName[quick[k][0].name] = st.status === 'fulfilled' ? st.value : []; });
     // "dune frank herbert": some libraries find nothing once the author's name is in the search. Those that
     // answered empty are asked again with just the title words (advanced search's Title, or the search
     // without the top match's author).
     const titleQ = opts.title || titleWordsOf(query, [].concat(...Object.values(byName)));
-    const empty = jobs.filter(j => !byName[j.name].length && sourceHealth[j.name] && sourceHealth[j.name].status === 'ok');
+    const empty = quick.map(([j]) => j).filter(j => !slow.has(j.name) && !byName[j.name].length && sourceHealth[j.name] && sourceHealth[j.name].status === 'ok');
     if (titleQ && fold(titleQ) !== fold(query) && empty.length) {
         await Promise.allSettled(empty.map(j => withDeadline(j.fn(titleQ), SEARCH_DEADLINE_MS, []).then(v => {
             if (!v.length || finished) return;
@@ -1938,6 +1966,8 @@ async function runFullSearch(query, mode, resolveTopN, env, onProgress, opts) {
             if (streaming) { got[j.name] = norm(j.name, v); onProgress({ done: j.name, count: v.length, status: 'ok', results: snapshot() }); }
         }).catch(() => {})));
     }
+    // Then whatever is still running (plugins on the page), up to LONG_MS.
+    (await Promise.allSettled(watched)).forEach((st, i) => { if (!(jobs[i].name in byName)) byName[jobs[i].name] = st.status === 'fulfilled' ? st.value : []; });
     const count = n => (byName[n] || []).length;
     const meta = () => ({
         libgen: count('libgen'), annas: count('annas'), archive: count('archive'), gutenberg: count('gutenberg'),
@@ -1969,7 +1999,8 @@ const searchCacheKey = (mode, query, opts) =>
     'https://edge-cache.internal/search/all?mode=' + encodeURIComponent(mode) + '&q=' + encodeURIComponent((query || '').trim().toLowerCase().slice(0, 200))
     + (optsKey(opts) ? '&o=' + encodeURIComponent(optsKey(opts)) : '')
     // Switching a source off must not be hidden by a remembered answer.
-    + (sourcesOff.size ? '&off=' + [...sourcesOff].sort().join(',') : '') + (generalSearch ? '&general=1' : '');
+    + (sourcesOff.size ? '&off=' + [...sourcesOff].sort().join(',') : '') + (generalSearch ? '&general=1' : '')
+    + (Object.keys(pluginTabs).length ? '&tabs=' + encodeURIComponent(JSON.stringify(Object.entries(pluginTabs).sort())) : '');
 
 // The whole answer (/search/all without stream, and /api/v1/search). The cache holds every result, shared
 // with the streamed search; links=direct and the libraries count are applied on the way out.
@@ -2103,6 +2134,9 @@ export default {
                     const writer = ts.writable.getWriter();
                     const enc = new TextEncoder();
                     const send = o => writer.write(enc.encode(JSON.stringify(o) + '\n')).catch(() => {});
+                    // A blank line every 15 s while plugins run, so proxies (a Cloudflare tunnel closes after 100 s of
+                    // silence) keep the connection open. The page skips blank lines.
+                    const alive = setInterval(() => writer.write(enc.encode('\n')).catch(() => {}), 15e3);
                     ctx.waitUntil((async () => {
                         try {
                             const { results, meta, labels } = await runFullSearch(query, mode, undefined, env, send, opts);
@@ -2110,7 +2144,7 @@ export default {
                             if (results.length > 0) edgePut(key, ctx, degradedTtl(meta, mode), ok({ source: 'all', results, meta, labels }));
                         } catch (e) {
                             await send({ error: String(e && e.message || e) });
-                        } finally { writer.close().catch(() => {}); }
+                        } finally { clearInterval(alive); writer.close().catch(() => {}); }
                     })());
                     return new Response(ts.readable, { headers: Object.assign({}, CORS, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' }) });
                 }

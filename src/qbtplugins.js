@@ -7,7 +7,8 @@
 // A plugin that lists only "all" (or nothing) is a general torrent search: it runs in every tab, but only while
 // "Include general torrent search" is on in Settings > Libraries, and is asked for "all".
 //
-// Each search starts the plugin as its own Python process (src/nova/run.py), stopped after TIMEOUT_MS; whatever it
+// Each search starts the plugin as its own Python process (src/nova/run.py). On the page it may run up to
+// LONG_MS (2 minutes), its results showing as they arrive; the JSON API stops it after TIMEOUT_MS. Whatever it
 // printed by then still counts. Its .torrent links are fetched only when a result is used (download, magnet copy),
 // through the plugin's own download_torrent() when it has one (private trackers log in there).
 import fs from 'node:fs';
@@ -21,7 +22,8 @@ import { storeTorrent, magnetFor, hexHash, MAX_BYTES } from './torrentfile.js';
 const RUNNER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'nova', 'run.py');
 const PYTHON = process.env.PYTHON || 'python3';
 export const QBT_CATEGORIES = ['all', 'anime', 'books', 'games', 'movies', 'music', 'pictures', 'software', 'tv'];
-export const TIMEOUT_MS = 28e3;       // under the search's own 30 s deadline
+export const TIMEOUT_MS = 28e3;       // plain (JSON API) searches: under the search's own 30 s deadline
+export const LONG_MS = 120e3;         // page searches: results stream in while the plugin runs
 const INFO_MS = 15e3, DOWNLOAD_MS = 11e3;
 const MAX_OUT = 4e6;                  // bytes of output read from one run
 
@@ -32,9 +34,10 @@ export function runPy(args, ms, onLine) {
         let out = '', err = '', buf = '', done = false, timedOut = false, size = 0;
         let child;
         try {
+            prepareHome();
             child = spawn(PYTHON, ['-I', '-B', RUNNER, ...args], {
                 // -I keeps PYTHONPATH and the user's site-packages out; -B: no __pycache__ in the (read-only) plugin folder.
-                env: { PATH: process.env.PATH || '/usr/bin:/bin', HOME: process.env.HOME || '/tmp', LANG: 'C.UTF-8', PYTHONIOENCODING: 'utf-8' },
+                env: { PATH: process.env.PATH || '/usr/bin:/bin', HOME, LANG: 'C.UTF-8', PYTHONIOENCODING: 'utf-8', ...(CA_FILE ? { SSL_CERT_FILE: CA_FILE } : {}) },
                 stdio: ['ignore', 'pipe', 'pipe'],
             });
         } catch (e) { return resolve({ out: '', err: e.message, code: -1, timedOut: false }); }
@@ -57,8 +60,26 @@ export function runPy(args, ms, onLine) {
         child.on('close', code => end(code));
     });
 }
-// The last meaningful line of a Python error, for the admin panel.
-const lastError = err => String(err || '').trim().split('\n').filter(l => l.trim() && !/^\s/.test(l) && !/Warning:/.test(l)).pop() || '';
+// The system's certificates, for plugins' HTTPS (Node carries its own; Python uses the system's).
+const CA_FILE = ['/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt'].find(f => { try { return fs.statSync(f).size > 0; } catch (e) { return false; } }) || '';
+// qBittorrent gives plugins a data folder in its home; some plugins (academictorrents) expect it to exist.
+const HOME = process.env.HOME || '/tmp';
+let homeReady = false;
+function prepareHome() {
+    if (homeReady) return;
+    try { fs.mkdirSync(path.join(HOME, '.local', 'share', 'qbit_plugins_data'), { recursive: true }); homeReady = true; } catch (e) { /* the plugin reports it */ }
+}
+
+// The last meaningful line of a Python error, for the admin panel. A missing package is said plainly.
+export function lastError(err) {
+    const text = String(err || '');
+    const mod = text.match(/ModuleNotFoundError: No module named '([^']+)'/);
+    if (mod) return `needs the Python package "${mod[1].split('.')[0]}", which is not in the image`;
+    if (/CERTIFICATE_VERIFY_FAILED/.test(text)) return 'could not check the site\'s HTTPS certificate (no certificates in the image?)';
+    return text.trim().split('\n').filter(l => l.trim() && !/^\s/.test(l) && !/Warning:/.test(l)).pop() || '';
+}
+// Errors a plugin printed but did not raise (qBittorrent's retrieve_url only logs a failed request and returns "").
+const printedError = err => String(err || '').split('\n').some(l => /error|exception|traceback|failed|refused|timed out/i.test(l) && !/Warning:/.test(l));
 
 // ── Result lines ─────────────────────────────────────────────────────────────
 // prettyPrinter's line: link|name (URL-quoted)|size in bytes|seeds|leech|engine url|description page|publish date
@@ -77,7 +98,7 @@ export function parseLine(line) {
 
 // Release names ("Night.of.the.Living.Dead.1968.1080p.BluRay.x264-GRP") made into a title and a year for naming
 // and matching. The full name stays on the result, so nothing is lost when this guesses wrong.
-const TAGS = /(^|\s)(2160p|1080p|1080i|720p|576p|480p|4k|uhd|hdr|bluray|blu ray|bdrip|brrip|bdremux|remux|webrip|web dl|webdl|web|hdtv|hdrip|dvdrip|dvdscr|dvd|x264|x265|h 264|h 265|h264|h265|hevc|avc|xvid|divx|aac|ac3|dts|ddp?5 1|atmos|proper|repack|extended|unrated|remastered|complete|multi|subs?|dubbed|s\d{1,2}(e\d{1,3})?|season \d+|flac|mp3|320|v0|24bit|16bit|epub|pdf|mobi|azw3|m4b|unabridged|abridged|iso|gog|x64|x86|win(dows)?|linux|mac(os)?|portable|incl)(?=\s|$)/i;
+const TAGS = /(^|\s)(2160p|1080p|1080i|720p|576p|480p|4k|uhd|hdr|bluray|blu ray|bdrip|brrip|bdremux|remux|webrip|web dl|webdl|web|hdtv|hdrip|dvdrip|dvdscr|dvd|x264|x265|h 264|h 265|h264|h265|hevc|avc|xvid|divx|aac|ac3|dts|ddp?5 1|atmos|proper|repack|extended|unrated|remastered|complete|multi|subs?|dubbed|s\d{1,2}(e\d{1,3})?|season \d+|flac|mp3|320|v0|24bit|16bit|epub|pdf|mobi|azw3|m4b|unabridged|abridged|iso|gog|x64|x86|v\d+(?: \d+)*|build \d+|update \d+|dlcs?|repack|win(dows)?|linux|mac(os)?|portable|incl)(?=\s|$)/i;
 export function parseRelease(name) {
     let s = String(name || '').trim();
     const full = s;
@@ -151,13 +172,14 @@ export async function loadPlugins(dir) {
         if (e.error) { errs.push({ file: 'qbt/' + path.basename(file), from: 'yours', error: e.error }); continue; }
         const cats = e.info.categories;
         const specific = (cats || []).filter(c => c !== 'all');
+        const pick = mode => catFor(cats, mode);
         const general = !specific.length;
         const kinds = general ? [...MODES] : modesForCategories(specific);
         defs.push({
             id: idFor(path.basename(file, '.py'), used), name: e.info.name.trim().slice(0, 60), kinds, general,
             about: general ? 'Torrents · general search, every tab' : `Torrents · ${specific.join(', ')}`,
-            colour: '', timeout: TIMEOUT_MS + 2e3, file: 'qbt/' + path.basename(file), from: 'yours', qbt: true,
-            search: (query, ctx) => searchPlugin(file, general, query, ctx),
+            colour: '', timeout: TIMEOUT_MS + 2e3, file: 'qbt/' + path.basename(file), from: 'yours', qbt: true, slow: true,
+            search: (query, ctx) => searchPlugin(file, pick(ctx.mode), query, ctx),
             resolve: (r, ctx) => resolvePlugin(r, ctx),
         });
     }
@@ -166,19 +188,40 @@ export async function loadPlugins(dir) {
 }
 export const pluginProblems = () => problems.slice();
 
-async function searchPlugin(file, general, query, ctx) {
-    // General plugins without categories are run with search(what), like qBittorrent does (run.py decides).
-    const cat = general ? 'all' : qbtCategoryOf(ctx.mode);
+// The category a plugin is asked for in a tab: the tab's own if it lists it, else "all" (also for plugins that list
+// no categories, which run.py then calls with search(what)), else the first it lists (a tab you assigned by hand).
+export function catFor(cats, mode) {
+    const want = qbtCategoryOf(mode);
+    if (!cats || cats.includes(want)) return want;
+    return cats.includes('all') ? 'all' : cats[0];
+}
+
+async function searchPlugin(file, cat, query, ctx) {
     const rows = [];
-    const r = await runPy(['search', file, cat, query], TIMEOUT_MS, line => { const p = parseLine(line); if (p && rows.length < 200) rows.push(p); });
-    if (!rows.length && r.code !== 0 && !r.timedOut) throw new Error(lastError(r.err) || 'the plugin failed');
-    if (r.timedOut) ctx.log(`stopped after ${TIMEOUT_MS / 1000}s with ${rows.length} results`);
+    const limit = ctx.timeLimit || TIMEOUT_MS;
+    // On the page, rows go out every 2 seconds while the plugin runs (ctx.partial), not only at the end.
+    let sent = 0, timer = null;
+    const flush = () => { timer = null; if (ctx.partial && rows.length > sent) { sent = rows.length; ctx.partial(toResults(rows, ctx.mode)); } };
+    const r = await runPy(['search', file, cat, query], limit, line => {
+        const p = parseLine(line);
+        if (p && rows.length < 300) { p.file = file; rows.push(p); if (ctx.partial && !timer) timer = setTimeout(flush, 2000); }
+    });
+    clearTimeout(timer);
+    if (!rows.length) {
+        // Nothing found is only "nothing found" when the plugin had no trouble getting there.
+        if (r.timedOut) throw Object.assign(new Error(`no results in ${Math.round(limit / 1000)} s`), { timeout: true });
+        if (r.code !== 0 || printedError(r.err)) throw new Error(lastError(r.err) || 'the plugin failed');
+    }
+    if (r.timedOut) ctx.log(`stopped after ${Math.round(limit / 1000)}s with ${rows.length} results`);
+    return toResults(rows, ctx.mode);
+}
+
+function toResults(rows, mode) {
     // Most seeded first, as qBittorrent's own list is usually read.
-    rows.sort((a, b) => b.seeds - a.seeds);
-    return rows.slice(0, 60).map(p => {
+    return [...rows].sort((a, b) => b.seeds - a.seeds).slice(0, 100).map(p => {
         const { title, year } = parseRelease(p.name);
         const out = {
-            title, year, release: p.name, filesize: p.size > 0 ? p.size : 0, format: formatOf(p.name, ctx.mode),
+            title, year, release: p.name, filesize: p.size > 0 ? p.size : 0, format: formatOf(p.name, mode),
             seeds: p.seeds, leech: p.leech,
             pageUrl: /^https?:\/\//i.test(p.desc) ? p.desc : '',
         };
@@ -186,8 +229,9 @@ async function searchPlugin(file, general, query, ctx) {
             const hash = hexHash(p.link);
             if (hash) { out.magnet = p.link; out.infoHash = hash; }
         } else {
-            const token = crypto.randomBytes(9).toString('hex');
-            pending.set(token, { file, url: p.link, name: p.name });
+            // One token per row, kept across the partial snapshots of a running search.
+            const token = p.token || (p.token = crypto.randomBytes(9).toString('hex'));
+            pending.set(token, { file: p.file, url: p.link, name: p.name });
             if (pending.size > PENDING_MAX) pending.delete(pending.keys().next().value);
             out.torrentToken = token;
         }

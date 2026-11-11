@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rbsd-qbt-'));
 process.env.DATA_DIR = path.join(root, 'data');
 process.env.SCRAPERS_DIR = path.join(root, 'mine');
+process.env.HOME = path.join(root, 'home');
 const QBT = path.join(process.env.SCRAPERS_DIR, 'qbt');
 fs.mkdirSync(QBT, { recursive: true });
 const plugin = (name, body) => fs.writeFileSync(path.join(QBT, name + '.py'), body);
@@ -62,6 +63,8 @@ const wantHash = crypto.createHash('sha1').update(Buffer.from(be(info), 'latin1'
         ['Big.Buck.Bunny.S01E02.WEB.h264', 'Big Buck Bunny', ''],
         ['Debian 12 netinst', 'Debian 12 netinst', ''],
         ['Dr. Strangelove', 'Dr. Strangelove', ''],
+        ['Frostpunk.v1.0.GOG', 'Frostpunk', ''],
+        ['Frostpunk: Complete Edition v1.6.2 + 3 DLCs', 'Frostpunk', ''],
     ];
     for (const [name, title, year] of cases) assert.deepEqual(parseRelease(name), { title, year }, name);
     const { formatOf } = await import('../src/qbtplugins.js');
@@ -121,6 +124,38 @@ class slowpoke(object):
         prettyPrinter({'link': 'magnet:?xt=urn:btih:' + 'e' * 40, 'name': 'first one', 'size': 5, 'seeds': 1, 'leech': 0, 'engine_url': self.url})
         time.sleep(60)
 `);
+plugin('cantreach', PY`
+from helpers import retrieve_url
+class cantreach(object):
+    url = 'https://down.example'
+    name = 'Cannot Reach'
+    supported_categories = {'all': 'all', 'games': 'g'}
+    def search(self, what, cat='all'):
+        retrieve_url('https://127.0.0.1:9/?s=' + what)   # refused: logged, returns ""
+`);
+plugin('needspkg', PY`
+import bs4_not_installed_here
+class needspkg(object):
+    url = 'https://p.example'
+    name = 'Needs Package'
+    supported_categories = {'games': 'g'}
+    def search(self, what, cat='all'):
+        pass
+`);
+plugin('trickle', PY`
+import time, os
+from novaprinter import prettyPrinter
+class trickle(object):
+    url = 'https://t.example'
+    name = 'Trickle'
+    supported_categories = {'games': 'g', 'software': 's'}
+    def search(self, what, cat='all'):
+        assert os.path.isdir(os.path.expanduser('~/.local/share/qbit_plugins_data')), 'no data folder'
+        prettyPrinter({'link': 'magnet:?xt=urn:btih:' + '1' * 40, 'name': 'Frostpunk v1.6 GOG', 'size': 5, 'seeds': 9, 'leech': 0, 'engine_url': self.url})
+        time.sleep(3.5)
+        prettyPrinter({'link': 'magnet:?xt=urn:btih:' + '2' * 40, 'name': 'Frostpunk.Complete.Edition-FitGirl', 'size': 5, 'seeds': 4, 'leech': 0, 'engine_url': self.url})
+`);
+plugin('sleeper', 'import time\nclass sleeper(object):\n    name = "Sleeper"\n    url = "https://z.example"\n    supported_categories = {"pictures": "p"}\n    def search(self, what, cat="all"):\n        time.sleep(30)\n');
 plugin('wrongname', 'class somethingelse(object):\n    name = "x"\n    url = "y"\n');
 plugin('badcat', 'class badcat(object):\n    name = "Bad"\n    url = "y"\n    supported_categories = {"films": 1}\n');
 plugin('syntaxerr', 'class syntaxerr(:\n');
@@ -128,7 +163,7 @@ plugin('syntaxerr', 'class syntaxerr(:\n');
 {
     await refreshScrapers(true);
     const by = Object.fromEntries(listScrapers().filter(s => s.qbt).map(s => [s.id, s]));
-    assert.deepEqual(Object.keys(by).sort(), ['qbteverything', 'qbtfakefilms', 'qbtnocats', 'qbtslowpoke']);
+    assert.deepEqual(Object.keys(by).sort(), ['qbtcantreach', 'qbteverything', 'qbtfakefilms', 'qbtnocats', 'qbtsleeper', 'qbtslowpoke', 'qbttrickle']);
     assert.deepEqual(by.qbtfakefilms.kinds, ['movies', 'tv'], 'categories become tabs');
     assert.equal(by.qbtfakefilms.general, false);
     assert.equal(by.qbtslowpoke.kinds.join(), 'games');
@@ -139,12 +174,18 @@ plugin('syntaxerr', 'class syntaxerr(:\n');
     assert.match(probs['qbt/wrongname.py'], /class named "wrongname"/);
     assert.match(probs['qbt/badcat.py'], /unknown categories: films/);
     assert.match(probs['qbt/syntaxerr.py'], /SyntaxError/);
+    assert.match(probs['qbt/needspkg.py'], /needs the Python package "bs4_not_installed_here"/, 'a missing package is named when it loads');
     // The general switch.
     const ids = (mode, general) => scrapersFor(mode, { general }).filter(s => s.qbt).map(s => s.id).sort();
     assert.deepEqual(ids('movies', false), ['qbtfakefilms']);
     assert.deepEqual(ids('movies', true), ['qbteverything', 'qbtfakefilms', 'qbtnocats']);
     assert.deepEqual(ids('ebooks', false), [], 'no book plugins here');
-    assert.deepEqual(ids('pictures', true), ['qbteverything', 'qbtnocats']);
+    assert.deepEqual(ids('pictures', true), ['qbteverything', 'qbtnocats', 'qbtsleeper']);
+    const { catFor } = await import('../src/qbtplugins.js');
+    assert.equal(catFor(['all', 'games'], 'games'), 'games', 'the tab\'s own category when listed');
+    assert.equal(catFor(['all', 'software'], 'games'), 'all', 'else "all"');
+    assert.equal(catFor(['software'], 'games'), 'software', 'else its first (a tab you assigned)');
+    assert.equal(catFor(null, 'games'), 'games', 'no categories: run.py calls search(what)');
     console.log('plugin loading: ok');
 }
 
@@ -188,6 +229,44 @@ plugin('syntaxerr', 'class syntaxerr(:\n');
     assert.match(r.out, /first%20one/, 'lines printed before the deadline are kept');
     assert.ok(TIMEOUT_MS < 30000, 'under the search deadline');
     console.log('slow plugins: ok');
+}
+
+// ── Telling "nothing found" from "could not search" ──────────────────────────
+{
+    const ctx = mode => ({ mode, log() {} });
+    await assert.rejects(getScraper('qbtcantreach').search('x', ctx('games')), /Retrieve URL error|refused/, 'a request the plugin only logged is a failure, not "0 results"');
+    // slowpoke prints one row then sleeps: a row means it found something, so it is not a failure.
+    assert.equal((await getScraper('qbtslowpoke').search('x', { ...ctx('games'), timeLimit: 1500 })).length, 1);
+    await assert.rejects(getScraper('qbtsleeper').search('x', { ...ctx('pictures'), timeLimit: 1500 }), e => e.timeout === true, 'out of time with nothing: a time-out');
+    const { lastError } = await import('../src/qbtplugins.js');
+    assert.match(lastError("Retrieve URL error. Reason: '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed'"), /certificate/);
+    console.log('plugin errors: ok');
+}
+
+// ── The page's search: plugins stream in for up to 2 minutes ──────────────────
+{
+    const sources = await import('../src/sources.js');
+    sources.setSourcesOff(['qbtslowpoke', 'qbtcantreach', 'qbtsleeper']);
+    const t0 = Date.now();
+    const raw = await (await sources.default.fetch(new Request('http://x/search/all?q=frostpunk&mode=games&stream=1'), {}, { waitUntil() {} })).text();
+    const events = raw.split('\n').filter(l => l.trim()).map(l => JSON.parse(l));
+    assert.ok(Date.now() - t0 > 3000, 'it waited for the plugin past its first row');
+    assert.deepEqual(events[0].slow.sort(), ['qbttrickle'], 'the page is told which sources are slow');
+    const part = events.findIndex(e => e.partial === 'qbttrickle'), done = events.findIndex(e => e.done === 'qbttrickle');
+    assert.ok(part > 0 && done > part, 'rows went out while the plugin was still running');
+    assert.equal(events[part].results.length, 1);
+    const fin = events.find(e => e.final).final;
+    assert.deepEqual(fin.results.map(r => r.release).sort(), ['Frostpunk v1.6 GOG', 'Frostpunk.Complete.Edition-FitGirl']);
+    assert.equal(sources.sourceHealth.qbttrickle.status, 'ok');
+    // Tabs assigned by hand: the general plugin joins Games with the switch off, and leaves Movies.
+    sources.setPluginTabs({ qbteverything: ['games'] });
+    const games = await (await sources.default.fetch(new Request('http://x/search/all?q=general&mode=games'), {}, { waitUntil() {} })).json();
+    assert.ok('qbteverything' in games.meta, 'assigned to Games');
+    const movies = await (await sources.default.fetch(new Request('http://x/search/all?q=nosferatu&mode=movies'), {}, { waitUntil() {} })).json();
+    assert.ok(!('qbteverything' in movies.meta), 'not in Movies');
+    sources.setPluginTabs({});
+    sources.setSourcesOff([]);
+    console.log('streamed plugin search and assigned tabs: ok');
 }
 
 // ── qBittorrent gets the .torrent file itself ─────────────────────────────────

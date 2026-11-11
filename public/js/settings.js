@@ -162,7 +162,7 @@ function libraries() {
                 const [info, colour] = SRC_INFO[l.id] || [l.about || '', l.colour || '#FBF8FF'];
                 const [stText, stCol] = STATE_TEXT[l.state] || STATE_TEXT.ok;
                 return `<div class="lib" style="border-top-color:${colour}"><div class="lh"><b>${esc(l.name)}</b>${sw(!off.has(l.id), l.name, `data-src="${l.id}"`)}</div>
-                    <span class="desc" style="font-size:14px">${esc(info)}</span>${l.scraper ? `<span class="desc mono" style="font-size:12px">${l.qbt ? 'qBittorrent plugin' : l.from === 'yours' ? 'your file' : 'drop-in'} · ${esc(l.file)}${l.general ? (sv().sources.general ? ' · general search on' : ' · general search off') : ''}</span>` : ''}<span class="lst" style="color:${stCol}">${stText}${l.ms != null && l.state !== 'off' ? ' · ' + (l.ms < 1000 ? l.ms + ' ms' : (l.ms / 1000).toFixed(1) + ' s') : ''}</span></div>`;
+                    <span class="desc" style="font-size:14px">${esc(info)}</span>${l.scraper ? `<span class="desc mono" style="font-size:12px">${l.qbt ? 'qBittorrent plugin' : l.from === 'yours' ? 'your file' : 'drop-in'} · ${esc(l.file)}${l.general ? (sv().sources.general ? ' · general search on' : ' · general search off') : ''}</span>` : ''}<span class="lst" style="color:${stCol}">${stText}${l.ms != null && l.state !== 'off' ? ' · ' + (l.ms < 1000 ? l.ms + ' ms' : (l.ms / 1000).toFixed(1) + ' s') : ''}</span>${l.error ? `<span class="desc liberr">${esc(l.error)}</span>` : ''}${l.qbt ? pluginTabs(l) : ''}</div>`;
             }).join('')}</div>
             ${scraperNote()}</section>
         <section aria-label="Link-only sites" class="sset" id="links" style="gap:16px">
@@ -177,6 +177,14 @@ function libraries() {
     <section class="sset" id="settings" style="margin-top:56px"><h2 class="h-sec">Preferences</h2></section>`;
 }
 
+// Which tabs a qBittorrent plugin runs in. Untouched, that follows its categories (and, for plugins that only list
+// "all", the general search switch); a click makes it your own list, which "Use its categories" undoes.
+function pluginTabs(l) {
+    const on = m => (l.tabs ? l.tabs.includes(m) : l.general ? !!sv().sources.general : l.kinds.includes(m));
+    return `<div class="ptabs" role="group" aria-label="Tabs ${esc(l.name)} runs in">${KIND_LIST.map(k => `<button type="button" class="ptab" data-ptab="${k.mode}" data-pid="${esc(l.id)}" aria-pressed="${on(k.mode)}">${esc(k.label)}</button>`).join('')}</div>
+        <span class="desc" style="font-size:12px">${l.tabs ? `Your choice · <button type="button" class="linkbtn" data-act="ptabreset" data-id="${esc(l.id)}">use its categories</button>` : 'From its categories · click to choose'}</span>`;
+}
+
 // Drop-in scrapers: where to put them, and any file that could not be used (with why).
 function scraperNote() {
     const sc = libs && libs.scrapers;
@@ -184,7 +192,7 @@ function scraperNote() {
     const bad = sc.problems || [];
     return `<div class="card" style="padding:18px 20px;display:flex;flex-direction:column;gap:8px">
         <span class="desc" style="font-size:14px;line-height:1.55">Scrapers marked as drop-in come from files. Add your own to <span class="mono priv" style="font-size:13px">${esc(sc.dir)}</span> (on the host: <span class="mono" style="font-size:13px">./scrapers</span> next to compose.yaml), and qBittorrent search plugins (.py files, unchanged) to its <span class="mono" style="font-size:13px">qbt</span> folder. The next search picks them up.</span>
-        <div class="rows subrows">${row('Include general torrent search', 'qBittorrent plugins that only list “all” join every search, whatever the tab. Off, they never run. Plugins that list categories always run in their tabs.', swk('sources.general', !!sv().sources.general, 'Include general torrent search'))}</div>
+        <div class="rows subrows">${row('Include general torrent search', 'qBittorrent plugins that only list “all” join every search, whatever the tab. Off, they never run. Plugins that list categories always run in their tabs. Tabs you pick on a plugin’s card replace both.', swk('sources.general', !!sv().sources.general, 'Include general torrent search'))}</div>
         ${bad.map(p => `<span class="err" style="font-size:14px"><b class="mono" style="font-size:13px">${esc(p.file)}</b> was skipped: ${esc(p.error)}</span>`).join('')}</div>`;
 }
 // The Just links list for the open tab differs from the one RaveBSD ships with.
@@ -507,7 +515,7 @@ function onInput(e) {
 // Whatever a click asks of the server, a failure ends as a message instead of nothing.
 const onClick = e => click(e).catch(err => toast(err.message));
 async function click(e) {
-    const t = e.target.closest('[data-act], [data-set], [data-seg], [data-src], [data-local], [data-tab]');
+    const t = e.target.closest('[data-act], [data-set], [data-seg], [data-src], [data-local], [data-tab], [data-ptab]');
     if (!t || !root.contains(t)) return;
     if (t.dataset.set) {
         const on = t.getAttribute('aria-checked') !== 'true';
@@ -539,6 +547,14 @@ async function click(e) {
         }
         return;
     }
+    if (t.dataset.ptab) {
+        const id = t.dataset.pid, l = ((libs && libs.list) || []).find(x => x.id === id);
+        if (!l) return;
+        const cur = new Set(l.tabs || (l.general ? (sv().sources.general ? KIND_LIST.map(k => k.mode) : []) : l.kinds));
+        cur.has(t.dataset.ptab) ? cur.delete(t.dataset.ptab) : cur.add(t.dataset.ptab);
+        if (await patch('sources.tabs', { ...sv().sources.tabs, [id]: KIND_LIST.map(k => k.mode).filter(m => cur.has(m)) })) reloadLibs();
+        return;
+    }
     if (t.dataset.tab) {
         const m = t.dataset.tab, on = t.getAttribute('aria-checked') !== 'true';
         const hidden = new Set(sv().searching.hidden || []); on ? hidden.delete(m) : hidden.add(m);
@@ -557,6 +573,7 @@ async function click(e) {
     }
     switch (t.dataset.act) {
         case 'attention': return goAttention();
+        case 'ptabreset': { const all = { ...sv().sources.tabs }; delete all[t.dataset.id]; if (await patch('sources.tabs', all)) reloadLibs(); return; }
         case 'resetlinks': {
             if (!await confirmBox('Reset the list?', `The ${esc(kindInfo((KIND_LIST.find(k => k.mode === ui.linksKind) || KIND_LIST[0]).kind).one)} sites go back to the ones RaveBSD started with. Sites you added are removed.`, 'Reset', false)) return;
             if (await patch('justLinks.' + ui.linksKind, sv().defaults.justLinks[ui.linksKind])) { drawSection('libraries'); toast('Back to the original list'); }
