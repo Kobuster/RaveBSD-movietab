@@ -90,13 +90,15 @@ const fileAsFor = j => {
     return (dir ? dir.replace(/\/+$/, '') + '/' : '') + (j.how === 'qbit' ? folderPath(tpl, b, { tidy: s.tidy }) + '/'
         : j.kind === 'audiobook' ? singleFileAudiobook(tpl, b).replace(/\.[^.]*$/, '/') : applyTemplate(tpl, b, { tidy: s.tidy }));
 };
+// The space gate (jobs.js): it starts by itself once the disk has room, e.g. after rclone moved finished downloads away.
+const spaceWait = j => `waiting for space (needs ${size(j.waitNeed || j.total) || 'more room'})`;
 // Phone: a compact card with a one-line status and the steps as words.
 function phoneJob(j, x, cover) {
     const p = Math.round((j.progress || 0) * 100);
     const fmt = String(j.format || '').toUpperCase();
-    if (j.state === 'queued') return `<article class="job waiting ph"><div class="job-t"><b>${esc(j.title)}</b><span class="jl1">${esc(fmt)} · ${j.wait === 'slot' ? 'waiting for a free slot' : j.wait === 'vpn' ? 'waiting for the VPN tunnel' : 'queued on the server'}</span></div>${x}</article>`;
+    if (j.state === 'queued') return `<article class="job waiting ph"><div class="job-t"><b>${esc(j.title)}</b><span class="jl1">${esc(fmt)} · ${j.wait === 'space' ? spaceWait(j) : j.wait === 'slot' ? 'waiting for a free slot' : j.wait === 'vpn' ? 'waiting for the VPN tunnel' : 'queued on the server'}</span></div>${x}</article>`;
     const ren = j.state === 'renaming';
-    const line = ren ? `${fmt} · renaming now` : j.how === 'qbit' ? `${fmt} · ${size(j.speed) || '0 KB'}/s · ${p}%` : `${fmt} · ${j.total ? p + '% of ' + size(j.total) : size(j.bytes) || 'starting'}`;
+    const line = ren ? `${fmt} · renaming now` : j.wait === 'space' ? `${fmt} · ${spaceWait(j)}` : j.how === 'qbit' ? `${fmt} · ${size(j.speed) || '0 KB'}/s · ${p}%` : `${fmt} · ${j.total ? p + '% of ' + size(j.total) : size(j.bytes) || 'starting'}`;
     const crumbs = `<div class="crumbs"><span style="color:${ren ? '#5EEAB4' : '#FFD54A'}">Download${ren ? ' ✓' : ''}</span><i aria-hidden="true">›</i><span style="${ren ? 'color:#FFD54A' : ''}">Rename</span><i aria-hidden="true">›</i><span>On the shelf</span></div>`;
     return `<article class="job ph${ren ? ' renaming' : ''}"><div class="job-h">${cover}<div class="job-t"><b>${esc(j.title)}</b><span class="jl1">${esc(line)}</span></div>${ren ? '' : x}</div>${crumbs}
         ${ren ? `<div class="slip sm">${j.originalName ? `<s>${esc(j.originalName)}</s>` : ''}<b>${privPath(fileAsFor(j))}</b></div>`
@@ -105,7 +107,7 @@ function phoneJob(j, x, cover) {
 function jobCard(j) {
     const x = `<button type="button" class="xbtn" data-act="cancel" data-id="${esc(j.id)}" aria-label="Cancel download of ${esc(j.title)}">${icon('x', 14, 3.6)}</button>`;
     if (j.state === 'queued') {
-        const why = j.wait === 'slot' ? `waiting for a free slot (${app.settings.qbit.directSlots} at a time)` : j.wait === 'vpn' ? 'waiting for the VPN tunnel' : j.how === 'qbit' ? 'handing it to qBittorrent' : 'queued on the server';
+        const why = j.wait === 'space' ? spaceWait(j) : j.wait === 'slot' ? `waiting for a free slot (${app.settings.qbit.directSlots} at a time)` : j.wait === 'vpn' ? 'waiting for the VPN tunnel' : j.how === 'qbit' ? 'handing it to qBittorrent' : 'queued on the server';
         return `<article class="job waiting"><div class="job-t"><b style="font-size:20px">${esc(j.title)}</b><span class="mono" style="font-size:13px;color:var(--text2)">${esc(String(j.format || '').toUpperCase())} · ${esc(j.source)} · ${why}</span></div>${x}</article>`;
     }
     const audio = j.kind === 'audiobook';
@@ -117,7 +119,7 @@ function jobCard(j) {
     const p = Math.round((j.progress || 0) * 100);
     let line, fill = '#FFD54A';
     if (j.how === 'qbit') {
-        line = `qBittorrent · ${size(j.speed) || '0 KB'}/s · ${plural(j.peers || 0, 'peer')}`;
+        line = j.wait === 'space' ? `qBittorrent · ${spaceWait(j)}` : `qBittorrent · ${size(j.speed) || '0 KB'}/s · ${plural(j.peers || 0, 'peer')}`;
         fill = 'linear-gradient(90deg,#2EE6F6,#4B63FF)';
     } else line = j.total ? `${size(j.bytes) || '0 KB'} of ${size(j.total)}${j.speed ? ' · ' + size(j.speed) + '/s' : ''}` : `${size(j.bytes) || 'Starting'}${j.speed ? ' · ' + size(j.speed) + '/s' : ''}`;
     return `<article class="job">${head}${steps(j)}

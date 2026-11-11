@@ -193,7 +193,7 @@ export function retry(jobId, me) {
     // The search result may still hold a fresher link (LibGen keys expire).
     const r = getResult(j.resultId);
     if (r && j.how === 'direct' && r.directUrl) j.link = r.directUrl;
-    Object.assign(j, { state: 'queued', error: '', progress: 0, bytes: 0, createdAt: Date.now() });
+    Object.assign(j, { state: 'queued', error: '', progress: 0, bytes: 0, createdAt: Date.now(), wait: '', spaceOk: false });
     save(); announceJobs();
     if (j.how === 'qbit') addToQbit(j); else pump();
     return pub(j);
@@ -231,7 +231,7 @@ let running = 0;
 // Nothing new starts while the VPN tunnel is down; server.js pumps again when it is back.
 export function pump() {
     while (running < settings.qbit.directSlots && !vpnBlocks()) {
-        const j = shelf.jobs.find(x => x.how === 'direct' && x.state === 'queued');
+        const j = shelf.jobs.find(x => x.how === 'direct' && x.state === 'queued' && x.wait !== 'space');
         if (!j) break;
         running++;
         runDirect(j).finally(() => {
@@ -242,7 +242,7 @@ export function pump() {
         });
     }
     // Jobs left waiting say so ("Waiting for a free slot (2 at a time)", or for the tunnel).
-    for (const j of shelf.jobs) if (j.how === 'direct' && j.state === 'queued') j.wait = vpnBlocks() ? 'vpn' : 'slot';
+    for (const j of shelf.jobs) if (j.how === 'direct' && j.state === 'queued' && j.wait !== 'space') j.wait = vpnBlocks() ? 'vpn' : 'slot';
     announceJobsSoon();
 }
 
@@ -304,6 +304,17 @@ async function runDirect(j) {
         const vid = j.owner && j.owner.type === 'visitor' && (j.owners || [])[0];
         const room = vid ? Math.min(quota() - visitorUsage(vid, j), totalCap() - visitorsTotal(j)) : Infinity;
         if (j.total > room) throw new Error(`That would go over your space here (${mb(quota())} each)`);
+        // The space gate (see spaceGate): a file that does not fit now waits, and starts again once there is room.
+        if (j.total) {
+            const disk = await freeSpace(dir);
+            if (disk.total && j.total > disk.free - SPACE_RESERVE) {
+                if (j.total > disk.free + shelfBytesTotal() - SPACE_RESERVE) throw new Error(`Too big for this server: it needs ${gb(j.total)}`);
+                clearTimeout(idle); if (res.body) res.body.cancel().catch(() => {});
+                Object.assign(j, { state: 'queued', wait: 'space', waitNeed: j.total, progress: 0, bytes: 0 });
+                save(); announceJobs();
+                return;
+            }
+        }
         // Made here, after the site answered, so a temp folder removed as another download ended is back.
         await fsp.mkdir(incoming, { recursive: true });
         j.part = path.join(incoming, j.id + '.part');
@@ -349,6 +360,7 @@ async function runDirect(j) {
 // ── qBittorrent ──────────────────────────────────────────────────────────────
 async function addToQbit(j) {
     try {
+        await qbit.ensurePrefs();
         // One qBittorrent already has (handed over before a restart, or added by hand) is followed, not added again.
         if (!(j.hash && await qbit.torrentInfo(j.hash))) {
             // A .torrent a search plugin handed over goes in as the file (see torrentfile.js), anything else as the magnet.
@@ -370,6 +382,7 @@ function watchTorrents() {
         const list = shelf.jobs.filter(j => j.how === 'qbit' && j.state === 'downloading');
         if (!list.length) { clearInterval(watching); watching = null; return; }
         round = true;
+        const seen = [];
         try { for (const j of list) {
             try {
                 const t = await qbit.torrentInfo(j.hash);
@@ -380,12 +393,69 @@ function watchTorrents() {
                 j.total = t.size || t.total_size || j.total; j.bytes = Math.round(j.total * j.progress); j.eta = t.eta;
                 const vid = j.owner && j.owner.type === 'visitor' && (j.owners || [])[0];
                 if (vid && j.total > quota() - visitorUsage(vid, j)) { await qbit.removeTorrent(j.hash, true).catch(() => {}); fail(j, `That would go over your space here (${mb(quota())} each)`); continue; }
-                if (qbit.isComplete(t)) { j.state = 'renaming'; announceJobs(); await finishTorrent(j, t); }
+                if (qbit.isComplete(t)) { j.state = 'renaming'; announceJobs(); await finishTorrent(j, t); continue; }
+                seen.push([j, t]);
             } catch (e) { j.qbitError = 'Could not reach qBittorrent'; }
-        } } finally { round = false; }
+        }
+        await spaceGate(seen);
+        } finally { round = false; }
         announceJobsSoon();
     }, 3000);
 }
+
+// ── The space gate ───────────────────────────────────────────────────────────
+// A torrent waits, stopped, until the disk has room for it: qBittorrent adds it stopped (a .torrent file) or stops it
+// once its metadata is in (a magnet), RaveBSD compares its size with the free space and starts it when it fits, oldest
+// first. Free space comes back as rclone (or anything else) takes finished downloads away. SPACE_RESERVE always stays
+// free for the system. A torrent that could not fit even with everything RaveBSD has on the disk gone fails at once.
+export const SPACE_RESERVE = 500e6;
+const STOPPED = /^(stoppedDL|pausedDL)$/;
+const sizeKnown = t => (t.size || 0) > 0 && !/^(metaDL|forcedMetaDL|checkingResumeData)$/.test(t.state);
+const leftOf = t => (typeof t.amount_left === 'number' ? t.amount_left : Math.round((t.size || 0) * (1 - (t.progress || 0))));
+const gb = n => (n / 1e9).toFixed(1) + ' GB';
+async function spaceGate(seen) {
+    if (!seen.length) return;
+    const disk = await freeSpace(settings.qbit.mapTo || dirFor(seen[0][0].kind));
+    if (!disk.total) return; // the folder cannot be measured: leave everything as it is
+    let budget = disk.free - SPACE_RESERVE;
+    // What the torrents already let through will still write (counted again even if qBittorrent reserved it: safe side).
+    for (const [j, t] of seen) {
+        if (!j.spaceOk && sizeKnown(t) && !STOPPED.test(t.state)) j.spaceOk = true; // running without the gate (added earlier, by hand, or an old qBittorrent)
+        if (j.spaceOk) budget -= leftOf(t);
+    }
+    // Space that comes back when what is on the shelf moves on, and when the other torrents finish and move on.
+    const freeable = disk.free + shelfBytesTotal() + seen.reduce((n, [, t]) => n + Math.max(0, (t.size || 0) - leftOf(t)), 0) - SPACE_RESERVE;
+    let blocked = false;
+    for (const [j, t] of [...seen].sort((a, b) => (a[0].createdAt || 0) - (b[0].createdAt || 0))) {
+        if (j.spaceOk || !sizeKnown(t)) continue;
+        const need = leftOf(t);
+        if (!blocked && need <= budget) {
+            try { await qbit.startTorrent(j.hash); } catch (e) { j.qbitError = 'Could not reach qBittorrent'; continue; }
+            j.spaceOk = true; j.wait = ''; budget -= need; save();
+            continue;
+        }
+        if (need > freeable) {
+            await qbit.removeTorrent(j.hash, true).catch(() => {});
+            fail(j, `Too big for this server: it needs ${gb(need)}, and even with everything else RaveBSD keeps there gone, only ${gb(Math.max(0, freeable))} would be free`);
+            continue;
+        }
+        // Oldest first: a younger torrent does not jump the queue, even if it would fit.
+        if (j.wait !== 'space') { j.wait = 'space'; j.waitNeed = need; save(); }
+        if (!STOPPED.test(t.state)) await qbit.stopTorrent(j.hash).catch(() => {});
+        blocked = true;
+    }
+}
+const shelfBytesTotal = () => Object.values(shelfBytes()).reduce((a, b) => a + b, 0);
+
+// Direct downloads waiting for space ("waiting for space") are looked at again every minute, oldest first.
+setInterval(async () => {
+    const waiting = shelf.jobs.filter(j => j.how === 'direct' && j.state === 'queued' && j.wait === 'space').sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    if (!waiting.length) return;
+    let room = (await freeSpace(dirFor(waiting[0].kind))).free - SPACE_RESERVE;
+    for (const j of waiting) { if ((j.waitNeed || 0) > room) break; room -= j.waitNeed || 0; j.wait = ''; }
+    pump();
+}, 60e3).unref();
+
 // After a restart, torrents carry on: qBittorrent kept going. One caught being handed over is handed over again
 // (or found there), and one caught being filed is filed again once the watcher sees it complete.
 for (const j of shelf.jobs) if (j.how === 'qbit' && j.state === 'renaming') j.state = 'downloading';

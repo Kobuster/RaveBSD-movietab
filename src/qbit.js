@@ -56,7 +56,9 @@ export async function addMagnet(magnet) {
     await call('/api/v2/torrents/createCategory', { form: { category, savePath: '' } }).catch(() => {});
     let r;
     // 409: qBittorrent already has this torrent. That is fine, RaveBSD will follow it.
-    try { r = await call('/api/v2/torrents/add', { form: { urls: magnet, category } }); }
+    // It stops by itself once its metadata is in (before any file is made), so RaveBSD can check its size against
+    // the free space first (jobs.js, the space gate). qBittorrent before 4.5 ignores this and just downloads.
+    try { r = await call('/api/v2/torrents/add', { form: { urls: magnet, category, stopCondition: 'MetadataReceived' } }); }
     catch (e) { if (/ 409$/.test(e.message)) return; throw e; }
     if (typeof r === 'string' && /fail/i.test(r)) throw new Error('qBittorrent did not accept the magnet');
 }
@@ -68,6 +70,9 @@ export async function addTorrentFile(buf, name = 'download.torrent') {
     const fd = new FormData();
     fd.append('torrents', new Blob([buf], { type: 'application/x-bittorrent' }), name);
     fd.append('category', category);
+    // The size is known already: it is added stopped, and RaveBSD starts it once there is room (both names: qBittorrent 5
+    // calls it stopped, 4 paused).
+    fd.append('stopped', 'true'); fd.append('paused', 'true');
     let r;
     try { r = await call('/api/v2/torrents/add', { multipart: fd }); }
     catch (e) { if (/ 409$/.test(e.message)) return; throw e; }
@@ -77,6 +82,25 @@ export async function addTorrentFile(buf, name = 'download.torrent') {
 export async function torrentInfo(hash) {
     const list = await call('/api/v2/torrents/info?hashes=' + encodeURIComponent(hash));
     return Array.isArray(list) ? list[0] || null : null;
+}
+
+// Stop / start one torrent: qBittorrent 5 calls it stop/start, 4 pause/resume.
+async function startStop(v5, v4, hash) {
+    try { await call(`/api/v2/torrents/${v5}`, { form: { hashes: hash } }); }
+    catch (e) { if (!/ 404$/.test(e.message)) throw e; await call(`/api/v2/torrents/${v4}`, { form: { hashes: hash } }); }
+}
+export const stopTorrent = hash => startStop('stop', 'pause', hash);
+export const startTorrent = hash => startStop('start', 'resume', hash);
+
+// Set once per start of RaveBSD: qBittorrent reserves a torrent's whole size as it starts (so a full disk stops it at
+// the beginning, not at 90 %), and downloads one torrent at a time (the rest wait in its queue).
+let prefsDone = false;
+export async function ensurePrefs() {
+    if (prefsDone) return;
+    try {
+        await call('/api/v2/app/setPreferences', { form: { json: JSON.stringify({ preallocate_all: true, queueing_enabled: true, max_active_downloads: 1 }) } });
+        prefsDone = true;
+    } catch (e) { console.warn('Could not set qBittorrent\'s preferences: ' + e.message); }
 }
 
 export const removeTorrent = (hash, deleteFiles) =>
