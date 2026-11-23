@@ -90,7 +90,9 @@ function why(reason) {
     if (/timed out/i.test(reason)) return 'it did not answer in time';
     if (/Connection refused/i.test(reason)) return 'it refused the connection';
     if (/Connection reset/i.test(reason)) return 'it dropped the connection';
-    return reason.slice(0, 120) || 'no reason given';
+    // urllib sometimes has no reason at all ('<none>', 'None'): usually a site that is down.
+    if (!reason || /^<?none>?$/i.test(reason.trim())) return 'it gave no reason (often a site that is down)';
+    return reason.slice(0, 120);
 }
 // Errors a plugin printed but did not raise (qBittorrent's retrieve_url only logs a failed request and returns "").
 const printedError = err => String(err || '').split('\n').some(l => /error|exception|traceback|failed|refused|timed out/i.test(l) && !/Warning:/.test(l));

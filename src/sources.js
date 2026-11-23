@@ -39,6 +39,7 @@ import { LONG_MS } from './qbtplugins.js';
 import { modeFrom } from './kinds.js';
 import { storedTorrent } from './torrentfile.js';
 import * as notices from './notices.js';
+import { refusesExit, findExit, exitWords, canRotate } from './rotate.js';
 
 const CORS = {
     'Access-Control-Allow-Origin':  '*',
@@ -1099,8 +1100,12 @@ async function searchLibriVox(query, mode) {
 // ── AudiobookBay (magnet links) ──────────────────────────────────────────────
 // A torrent index, not a file host. Detail pages show an Info Hash and tracker URLs but no magnet link,
 // so we build one: magnet:?xt=urn:btih:HASH&dn=NAME&tr=TRACKER1&tr=TRACKER2
-// audiobookbay.nl does not answer, only .lu does. Add new mirrors to ABB_MIRRORS.
-const ABB_MIRRORS = ['https://audiobookbay.lu'];
+// Its domains change. Checked 2026-11-23: only .lu has a valid certificate (.fi and .is expired, .se and .nl
+// name another site); the others stay listed in case they are fixed, and are only tried after .lu fails. A bad
+// certificate is never accepted. Add new domains here.
+const ABB_MIRRORS = ['https://audiobookbay.lu', 'https://audiobookbay.fi', 'https://audiobookbay.is', 'https://audiobookbay.se', 'https://audiobookbay.nl'];
+// Does AudiobookBay answer on this exit? Its homepage, with its own name on it.
+const abbAnswers = async () => { const { text } = await fetchText(ABB_MIRRORS[0] + '/', { ms: 10000, budget: 15000, tries: 1, check: t => /audiobook ?bay/i.test(t) || 'not AudiobookBay' }); return !!text; };
 
 // AudiobookBay answers a request it takes for a bot with its homepage: same address, its "latest uploads" list
 // instead of the search results or the post. That is a failure to report (and try again), not "nothing found".
@@ -1118,15 +1123,20 @@ async function searchAudiobookBay(query) {
     // Search is case-insensitive, so lowercase it.
     const lowerQuery = query.toLowerCase();
     const why = [];
-    for (const mirror of ABB_MIRRORS) {
+    for (const mirror of rankMirrors(ABB_MIRRORS, hostHealth)) {
         // cat=undefined,undefined matches what the site's own search box sends
         const url = `${mirror}/?s=${encodeURIComponent(lowerQuery)}&cat=undefined%2Cundefined`;
+        const host = hostOf(url), t0 = Date.now();
         try {
-            const { text } = await fetchText(url, { ms: 9000, budget: 26000, check: abbSearchPage });
+            const { text } = await fetchText(url, { ms: 9000, budget: mirror === ABB_MIRRORS[0] ? 26000 : 8000, check: abbSearchPage });
+            noteHost(host, true, Date.now() - t0);
             return parseAbbSearchHtml(text, mirror);
-        } catch (e) { why.push(e.message); }
+        } catch (e) { noteHost(host, false, 0, e.message); why.push(e.message); }
     }
-    throw new SourceError(why.join('; ') || 'AudiobookBay did not answer');
+    // Nothing answered. If the connection to AudiobookBay never opens while other sites answer, it refuses this
+    // VPN exit: RaveBSD looks for one it answers on (rotate.js), and the failure says so.
+    const how = !canRotate() ? '' : await refusesExit(ABB_MIRRORS[0] + '/').then(no => no ? findExit('audiobookbay', 'AudiobookBay', abbAnswers) : '').catch(() => '');
+    throw new SourceError(exitWords(how) ? `AudiobookBay: ${exitWords(how)}` : why[0] || 'AudiobookBay did not answer');
 }
 
 function parseAbbSearchHtml(html, mirror) {

@@ -17,6 +17,7 @@ Everything that runs on the RaveBSD server. Plain Node 24 ES modules, no framewo
 | `netguard.js` | `fetchPublic()`: links scraped off other sites (covers, files) may only reach public addresses, checked again on every redirect, so a listing cannot point the server at the owner's router or other containers. |
 | `slum.js` | Reads open-slum.org (the Shadow Library Uptime Monitor) every 30 minutes and orders mirrors by status. Local health still has the last word. |
 | `qbit.js` | qBittorrent Web API v2 client: log in, add a magnet in RaveBSD's category, read progress, remove, map paths between containers. |
+| `rotate.js` | Sites that refuse certain VPN exits (AudiobookBay): `refusesExit` tells a refused connection from a broken tunnel, `findExit` switches Gluetun's exit in the background until the site answers, `ROUND` exits at most, then `COOLDOWN_MS` before the next round, with a notice either way. |
 | `vpn.js` | Gluetun control server: is the tunnel up, exit IP and place, switch exit. `vpnBlocks()` pauses searching and downloading when the tunnel drops (if the owner asked for that). |
 | `zip.js` | Store-only zip writer (an audiobook folder is saved to a device as one file) and a bounded, traversal-safe `extractZip` (audiobooks that arrive zipped). No ZIP64, so nothing over 4 GB. |
 

@@ -60,6 +60,7 @@ const { scraperProblems } = await import('../src/scrapers.js');
     const log = "Retrieve URL error. Reason: '[Errno -2] Name or service not known'. URL: 'https://torrentgalaxy.to/torrents.php?search=dune'.\nTraceback (most recent call last):\n  File \"x.py\", line 118, in search\nIndexError: list index out of range";
     assert.equal(lastError(log), 'could not reach torrentgalaxy.to: its address does not resolve (the site may be gone, or have moved)');
     assert.equal(lastError("Retrieve URL error. Reason: 'timed out'. URL: 'https://a.example/x'."), 'could not reach a.example: it did not answer in time');
+    assert.equal(lastError("Retrieve URL error. Reason: '<none>'. URL: 'https://api.c.example/x'."), 'could not reach api.c.example: it gave no reason (often a site that is down)');
     assert.equal(lastError('Traceback\n  File "x"\nKeyError: \'seeders\''), "KeyError: 'seeders'", 'other errors stay as they were');
 }
 

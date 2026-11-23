@@ -771,7 +771,7 @@ function heading(list) {
 // A broken search (with what came in shown below it) and the server's notices for the admin (app.js).
 function noticeBlock() {
     const broke = S.broke && mainCount() ? `<div class="banner coral"><span class="grow">${esc(S.broke)}. What came in before is below.</span><button type="button" class="btn outline sm" data-act="again">Search again</button></div>` : '';
-    return `<div class="rnotices">${broke}${noticesHtml(['source', 'plugin'])}</div>`;
+    return `<div class="rnotices">${broke}${noticesHtml(['source', 'plugin', 'exit'])}</div>`;
 }
 // A hidden stand-in, so a banner that turns up while the page is open has a place to land.
 const NO_NEEDS = '<span class="needs" hidden></span>';
