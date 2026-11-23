@@ -162,7 +162,7 @@ function libraries() {
                 const [info, colour] = SRC_INFO[l.id] || [l.about || '', l.colour || '#FBF8FF'];
                 const [stText, stCol] = STATE_TEXT[l.state] || STATE_TEXT.ok;
                 return `<div class="lib" style="border-top-color:${colour}"><div class="lh"><b>${esc(l.name)}</b>${sw(!off.has(l.id), l.name, `data-src="${l.id}"`)}</div>
-                    <span class="desc" style="font-size:14px">${esc(info)}</span>${l.scraper ? `<span class="desc mono" style="font-size:12px">${l.qbt ? 'qBittorrent plugin' : l.from === 'yours' ? 'your file' : 'drop-in'} · ${esc(l.file)}${l.general ? (sv().sources.general ? ' · general search on' : ' · general search off') : ''}</span>` : ''}<span class="lst" style="color:${stCol}">${stText}${l.ms != null && l.state !== 'off' ? ' · ' + (l.ms < 1000 ? l.ms + ' ms' : (l.ms / 1000).toFixed(1) + ' s') : ''}</span>${l.error ? `<span class="desc liberr">${esc(l.error)}</span>` : ''}${l.qbt ? pluginTabs(l) : ''}</div>`;
+                    <span class="desc" style="font-size:14px">${esc(info)}</span>${l.scraper ? `<span class="desc mono" style="font-size:12px">${l.qbt ? 'qBittorrent plugin' : l.from === 'yours' ? 'your file' : 'drop-in'} · ${esc(l.file)}${l.general && !l.tabs ? ' · general search: the switch on the search page' : ''}</span>` : ''}<span class="lst" style="color:${stCol}">${stText}${l.ms != null && l.state !== 'off' ? ' · ' + (l.ms < 1000 ? l.ms + ' ms' : (l.ms / 1000).toFixed(1) + ' s') : ''}</span>${l.error ? `<span class="desc liberr">${esc(l.error)}</span>` : ''}${l.qbt ? pluginTabs(l) : ''}</div>`;
             }).join('')}</div>
             ${scraperNote()}</section>
         <section aria-label="Link-only sites" class="sset" id="links" style="gap:16px">
@@ -177,12 +177,13 @@ function libraries() {
     <section class="sset" id="settings" style="margin-top:56px"><h2 class="h-sec">Preferences</h2></section>`;
 }
 
-// Which tabs a qBittorrent plugin runs in. Untouched, that follows its categories (and, for plugins that only list
-// "all", the general search switch); a click makes it your own list, which "Use its categories" undoes.
+// Which tabs a qBittorrent plugin runs in. Untouched, that follows its categories (plugins that only list "all" run in
+// every tab while "General torrent search" is on, a switch on the search page); a click makes it your own list, which
+// "Use its categories" undoes.
 function pluginTabs(l) {
-    const on = m => (l.tabs ? l.tabs.includes(m) : l.general ? !!sv().sources.general : l.kinds.includes(m));
+    const on = m => (l.tabs ? l.tabs.includes(m) : l.general ? false : l.kinds.includes(m));
     return `<div class="ptabs" role="group" aria-label="Tabs ${esc(l.name)} runs in">${KIND_LIST.map(k => `<button type="button" class="ptab" data-ptab="${k.mode}" data-pid="${esc(l.id)}" aria-pressed="${on(k.mode)}">${esc(k.label)}</button>`).join('')}</div>
-        <span class="desc" style="font-size:12px">${l.tabs ? `Your choice · <button type="button" class="linkbtn" data-act="ptabreset" data-id="${esc(l.id)}">use its categories</button>` : 'From its categories · click to choose'}</span>`;
+        <span class="desc" style="font-size:12px">${l.tabs ? `Your choice · <button type="button" class="linkbtn" data-act="ptabreset" data-id="${esc(l.id)}">use its categories</button>` : l.general ? 'Every tab, while “General torrent search” is on (search page) · click to pick tabs instead' : 'From its categories · click to choose'}</span>`;
 }
 
 // Drop-in scrapers: where to put them, and any file that could not be used (with why).
@@ -192,7 +193,7 @@ function scraperNote() {
     const bad = sc.problems || [];
     return `<div class="card" style="padding:18px 20px;display:flex;flex-direction:column;gap:8px">
         <span class="desc" style="font-size:14px;line-height:1.55">Scrapers marked as drop-in come from files. Add your own to <span class="mono priv" style="font-size:13px">${esc(sc.dir)}</span> (on the host: <span class="mono" style="font-size:13px">./scrapers</span> next to compose.yaml), and qBittorrent search plugins (.py files, unchanged) to its <span class="mono" style="font-size:13px">qbt</span> folder. The next search picks them up.</span>
-        <div class="rows subrows">${row('Include general torrent search', 'qBittorrent plugins that only list “all” join every search, whatever the tab. Off, they never run. Plugins that list categories always run in their tabs. Tabs you pick on a plugin’s card replace both.', swk('sources.general', !!sv().sources.general, 'Include general torrent search'))}</div>
+        <span class="desc" style="font-size:14px;line-height:1.55">qBittorrent plugins that only list “all” run in every tab while “General torrent search” is on: that switch is on the search page. Plugins that list categories always run in their tabs. Tabs you pick on a plugin’s card replace both.</span>
         ${bad.map(p => `<span class="err" style="font-size:14px"><b class="mono" style="font-size:13px">${esc(p.file)}</b> was skipped: ${esc(p.error)}</span>`).join('')}</div>`;
 }
 // The Just links list for the open tab differs from the one RaveBSD ships with.
@@ -434,7 +435,7 @@ function vpn() {
 function privacy() {
     return head('privacy', 'Privacy and backup') + `<div class="card rows">
         ${row('Keep stats', 'Numbers only: authors, formats and sizes, never what you typed in the search bar. Switching it off stops the counting and deletes what was counted. See them on the Stats page under Shelf.', swk('statsEnabled', sv().statsEnabled, 'Keep stats'))}
-        <div class="row" style="flex-direction:column;align-items:flex-start;gap:4px"><b style="font-size:19px;font-weight:800">What you search for is never saved</b><span class="desc">Not in files, not in logs. Recent results sit in memory for 10 minutes so repeats are quick, then they are gone, and they are gone after a restart too.</span></div>
+        <div class="row" style="flex-direction:column;align-items:flex-start;gap:4px"><b style="font-size:19px;font-weight:800">What you search for is never saved</b><span class="desc">Not in files, not in logs, not in memory: every search asks the libraries again, and the results are gone after a restart.</span></div>
         ${row('Backup and restore', 'Settings, saved logins, the shelf list and stats in one file (no books). It holds secrets, so keep it private.', `<div class="btnrow" style="gap:10px"><a class="btn" href="/api/backup" download style="background:#8FD0FF;color:var(--ink);box-shadow:0 4px 0 #4C8FCC">Download backup</a><label class="btn outline" style="cursor:pointer">Restore<input type="file" accept="application/json,.json" data-act="restore" class="sr"></label></div>`)}
         </div></section>`;
 }
@@ -550,7 +551,7 @@ async function click(e) {
     if (t.dataset.ptab) {
         const id = t.dataset.pid, l = ((libs && libs.list) || []).find(x => x.id === id);
         if (!l) return;
-        const cur = new Set(l.tabs || (l.general ? (sv().sources.general ? KIND_LIST.map(k => k.mode) : []) : l.kinds));
+        const cur = new Set(l.tabs || (l.general ? [] : l.kinds));
         cur.has(t.dataset.ptab) ? cur.delete(t.dataset.ptab) : cur.add(t.dataset.ptab);
         if (await patch('sources.tabs', { ...sv().sources.tabs, [id]: KIND_LIST.map(k => k.mode).filter(m => cur.has(m)) })) reloadLibs();
         return;

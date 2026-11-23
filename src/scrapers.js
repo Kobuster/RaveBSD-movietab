@@ -44,6 +44,7 @@ export function checkScraper(def) {
     if (!Array.isArray(def.kinds) || !def.kinds.length || def.kinds.some(k => !MODES.includes(k))) return `kinds must list one or more of ${MODES.join(', ')}`;
     if (typeof def.search !== 'function') return 'search(query, ctx) is missing';
     if (def.resolve != null && typeof def.resolve !== 'function') return 'resolve must be a function when given';
+    if (def.aside != null && typeof def.aside !== 'boolean') return 'aside must be true or false when given';
     return '';
 }
 
@@ -64,6 +65,8 @@ async function loadFile(file, from) {
         about: typeof def.about === 'string' ? def.about.slice(0, 200) : '',
         colour: typeof def.colour === 'string' && /^#[0-9a-f]{3,8}$/i.test(def.colour) ? def.colour : '',
         timeout: Math.min(60e3, Math.max(2e3, Number(def.timeout) || 20e3)),
+        // aside: its results always go to "Other results" on the page (a loose search, like Internet Archive's).
+        aside: !!def.aside,
         search: def.search, resolve: def.resolve || null, file: path.basename(file), from,
     } };
     if (error) console.warn(`Scraper ${file} was skipped: ${error}`);
@@ -104,5 +107,5 @@ export const scrapersFor = (mode, { general = false } = {}) => [...active.values
 export const getScraper = id => active.get(id) || null;
 export const scraperByName = name => [...active.values()].find(s => s.name === name) || null;
 // For the admin panel: what is loaded and what was skipped.
-export const listScrapers = () => [...active.values()].map(({ id, name, kinds, about, colour, file, from, general, qbt }) => ({ id, name, kinds, about, colour, file, from, general: !!general, qbt: !!qbt }));
+export const listScrapers = () => [...active.values()].map(({ id, name, kinds, about, colour, file, from, general, qbt, aside }) => ({ id, name, kinds, about, colour, file, from, general: !!general, qbt: !!qbt, aside: !!aside }));
 export const scraperProblems = () => problems.slice();

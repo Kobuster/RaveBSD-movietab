@@ -38,7 +38,7 @@ const S = {
     mode: 'ebooks', q: '', adv: null, results: [], patches: {}, sources: [], answered: [], status: {},
     searching: false, finished: false, error: '', seq: 0, view: null,
     f: { fmt: 'all', link: 'any', len: 'any', narrator: '', sort: 'best' }, sel: '', page: 0,
-    resolved: 0, toResolve: 0, dl: {},
+    resolved: 0, toResolve: 0, dl: {}, errors: {}, asideOpen: false, asideN: 30, failOpen: false, slow: [],
 };
 let root = null, onBus = [];
 
@@ -54,6 +54,8 @@ export async function mount(el, { path, state }) {
     syncJobs(app.jobs);
     root.addEventListener('click', onClick);
     root.addEventListener('change', onChange);
+    // "Why" under the heading stays open while the heading is drawn again (toggle does not bubble: listen on the way down).
+    root.addEventListener('toggle', e => { if (e.target.matches && e.target.matches('.rfail')) S.failOpen = e.target.open; }, true);
     root.addEventListener('keydown', onKey);
     document.addEventListener('keydown', onDocKey);
     root.addEventListener('pointerdown', onPointerDown);
@@ -138,6 +140,7 @@ function renderDiscover() {
           </form>
         </div>
         ${phone ? advPanel(true) : ''}
+        ${genButton('dgen') ? `<div class="dgenrow">${genButton('dgen')}</div>` : ''}
         <p class="derr err" id="derr" role="alert"></p>
     </div>`;
     $('#dform').addEventListener('submit', e => { e.preventDefault(); const q = $('#q').value.trim(); if (q) startSearch(q, null, true); else $('#q').focus(); });
@@ -186,9 +189,23 @@ function readAdv() {
     return { title: v('a-title'), author: v('a-author'), isbn: v('a-isbn'), lang: lang === 'Any language' ? '' : lang, from: v('a-from').replace(/\D/g, ''), to: v('a-to').replace(/\D/g, ''), formats };
 }
 
+// ── General torrent search ───────────────────────────────────────────────────
+// qBittorrent plugins that only search "all categories" (and have no tabs picked by hand in Libraries) run when this
+// switch is on, in every tab. It sits on the search page and Discover; this browser remembers it. Shown only when
+// there are such plugins.
+const generalInfo = () => (app.status && app.status.general) || { plugins: 0, on: false };
+const generalOn = () => (prefs.general == null ? !!generalInfo().on : prefs.general);
+function genButton(cls = '') {
+    const g = generalInfo();
+    if (!g.plugins) return '';
+    const on = generalOn();
+    return `<div class="fseg gen ${cls}" role="group" aria-label="General torrent search"><button type="button" data-act="general" aria-pressed="${on}" title="${g.plugins} plugin${g.plugins === 1 ? '' : 's'} that only search all categories, in every tab">General torrent search · ${on ? 'on' : 'off'}</button></div>`;
+}
+
 // ── Searching ────────────────────────────────────────────────────────────────
 function searchUrl(q, mode, adv) {
     const p = new URLSearchParams({ q, mode, stream: '1' });
+    if (generalInfo().plugins) p.set('general', generalOn() ? '1' : '0');
     if (adv) {
         if (adv.formats.length) p.set('formats', adv.formats.join(','));
         const from = adv.from || adv.to, to = adv.to || adv.from;
@@ -220,10 +237,11 @@ function searchAgain(q, adv) {
 // shows the progress in its heading and fills in as libraries answer.
 async function startSearch(q, adv, fromDiscover) {
     const seq = ++S.seq;
-    Object.assign(S, { q, adv, results: [], patches: {}, sources: [], slow: [], answered: [], status: {}, searching: true, finished: false, shown: false, error: '', sel: '', picked: '', page: 0, listN: 0, resolved: 0, toResolve: 0 });
-    resolveQueue.length = 0;
+    Object.assign(S, { q, adv, results: [], patches: {}, sources: [], slow: [], answered: [], status: {}, errors: {}, searching: true, finished: false, shown: false, error: '', sel: '', picked: '', page: 0, listN: 0, resolved: 0, toResolve: 0, asideOpen: false, asideN: 30, failOpen: false });
+    resolveQueue.length = 0; abbQueue.length = 0;
     resetFilters();
     if (fromDiscover) toggleAdv(false);
+    const g = $('.dgenrow'); if (g) g.style.visibility = 'hidden'; // the switch steps aside while the bar animates
     const flow = fromDiscover ? discoverFlow(seq) : null;
     app.lastResults = resultsUrl();
     if (!fromDiscover) { S.settleOnce = true; history.replaceState({ keepScroll: true }, '', app.lastResults); drawNav(); renderResults(); }
@@ -258,7 +276,7 @@ async function startSearch(q, adv, fromDiscover) {
     }
     if (seq !== S.seq) return;
     S.searching = false; S.finished = true;
-    if (flow && !flow.ended()) flow.allIn(); else { refreshResults(); preloadCovers(S.results.slice(0, 80).filter(r => r.coverUrl)); }
+    if (flow && !flow.ended()) flow.allIn(); else { refreshResults(); preloadCovers(filtered().slice(0, 80).filter(r => r.coverUrl)); }
 }
 
 // Once the results are on screen, the flow is over and later answers (qBittorrent plugins run up to 2 minutes)
@@ -270,6 +288,7 @@ function onEvent(ev, flow) {
     if (ev.done) {
         if (!S.answered.includes(ev.done)) S.answered.push(ev.done);
         S.status[ev.done] = ev.status;
+        if (ev.error) S.errors[ev.done] = ev.error; else delete S.errors[ev.done];
         setResults(ev.results);
         tick(flow);
         return;
@@ -293,8 +312,37 @@ function setResults(list) {
     if (!S.shown && S.sources.length && quickIn()) S.shown = true;
     // Until a book is picked by hand, the selection follows the best match as results stream in.
     if (S.sel !== S.picked || !S.results.some(r => r.id === S.sel)) S.sel = '';
-    for (const r of S.results) if (r.linkType === 'pending' && !S.patches[r.id] && !resolveQueue.includes(r.id) && !resolving.has(r.id)) { resolveQueue.push(r.id); S.toResolve++; }
+    queueVisible();
+}
+
+// File links are looked up for what is on screen: the open shelf (on a phone the book and its neighbours), the list
+// rows shown, and Other results while it is open. Everything else waits until it comes into view, so a search with
+// fifty LibGen results no longer sends fifty requests to LibGen at once.
+function visibleResults() {
+    const list = filtered();
+    let vis;
+    if (view() === 'list') vis = list.slice(0, S.listN || 50);
+    else if (isPhone()) { const i = Math.max(0, list.findIndex(x => x.id === S.sel)); vis = list.slice(Math.max(0, i - 6), i + 7); }
+    else { const i = Math.max(0, list.findIndex(x => x.id === S.sel)), p = Math.floor(i / PER_SHELF); vis = list.slice(p * PER_SHELF, p * PER_SHELF + PER_SHELF); }
+    if (S.asideOpen) vis = vis.concat(asideList().slice(0, S.asideN));
+    return vis;
+}
+function queueVisible() {
+    const vis = visibleResults();
+    for (const r of vis) if (r.linkType === 'pending' && !S.patches[r.id] && !resolveQueue.includes(r.id) && !resolving.has(r.id)) { resolveQueue.push(r.id); S.toResolve++; }
     pumpResolve();
+    // AudiobookBay: its posts (magnet, format, size) are read one at a time, for the picked result and the first rows.
+    const sel = vis.find(r => r.id === S.sel);
+    if (sel) readPost(sel.id);
+    if (view() === 'list') vis.filter(r => r.source === 'AudiobookBay').slice(0, 5).forEach(r => readPost(r.id));
+}
+
+// What /resolve tells about one result, as a patch on it. linkError: why no file link could be found.
+function patchFrom(r, res) {
+    const patch = { linkType: r.linkType || (r.directUrl ? 'direct' : r.magnet ? 'magnet' : 'page'), fileAs: r.fileAs, onShelf: r.onShelf, format: r.format || undefined, filesize: r.filesize || undefined, magnet: r.magnet || undefined, infoHash: r.infoHash || undefined, length: r.length || undefined, bitrate: r.bitrate || undefined,
+        abridged: typeof r.abridged === 'boolean' ? r.abridged : undefined, narrator: r.narrator || undefined, author: res && !res.author && r.author ? r.author : undefined, linkError: r.error || '' };
+    for (const k of Object.keys(patch)) if (patch[k] === undefined) delete patch[k];
+    return patch;
 }
 
 // Asks the server for each result's real file link, 4 at a time, so link types and filters settle.
@@ -305,11 +353,9 @@ function pumpResolve() {
         resolving.add(id);
         api('/resolve?id=' + encodeURIComponent(id)).then(r => {
             if (seq !== S.seq) return;
-            const patch = { linkType: r.linkType || (r.directUrl ? 'direct' : r.magnet ? 'magnet' : 'page'), fileAs: r.fileAs, onShelf: r.onShelf, format: r.format || undefined, filesize: r.filesize || undefined, magnet: r.magnet || undefined, infoHash: r.infoHash || undefined, length: r.length || undefined, bitrate: r.bitrate || undefined,
-                abridged: typeof r.abridged === 'boolean' ? r.abridged : undefined, narrator: r.narrator || undefined };
-            for (const k of Object.keys(patch)) if (patch[k] === undefined) delete patch[k];
-            S.patches[id] = patch;
             const res = S.results.find(x => x.id === id);
+            const patch = patchFrom(r, res);
+            S.patches[id] = patch;
             if (res) Object.assign(res, patch);
         }).catch(() => {
             if (seq !== S.seq) return;
@@ -322,6 +368,30 @@ function pumpResolve() {
             pumpResolve();
         });
     }
+}
+
+// AudiobookBay posts: one request at a time (the site refuses a server that asks for many at once).
+const abbQueue = [], abbRead = new Set();
+let abbBusy = false;
+function readPost(id) {
+    const r = S.results.find(x => x.id === id);
+    if (!r || r.source !== 'AudiobookBay' || r.magnet || abbRead.has(S.seq + '|' + id) || abbQueue.includes(id)) return;
+    abbQueue.push(id);
+    pumpAbb();
+}
+function pumpAbb() {
+    if (abbBusy || !abbQueue.length) return;
+    abbBusy = true;
+    const id = abbQueue.shift(), seq = S.seq;
+    abbRead.add(seq + '|' + id);
+    api('/resolve?id=' + encodeURIComponent(id)).then(r => {
+        if (seq !== S.seq) return;
+        const res = S.results.find(x => x.id === id);
+        const patch = patchFrom(r, res);
+        S.patches[id] = patch;
+        if (res) Object.assign(res, patch);
+        if (location.pathname === '/results') refreshSoon();
+    }).catch(() => {}).finally(() => { abbBusy = false; pumpAbb(); });
 }
 
 // ── The Discover → Results animation ─────────────────────────────────────────
@@ -358,8 +428,8 @@ function discoverFlow(seq) {
         const quick = S.sources.filter(s => !S.slow.includes(s)), quickDone = quick.filter(s => S.answered.includes(s)).length;
         const waited = Date.now() - started;
         if (done >= n && n) allInResolve();
-        else if (S.results.length && done / n >= 0.6 && waited > 9000) allInResolve();
-        else if (n && S.slow.length && quickDone >= quick.length && (S.results.length || waited > 15000)) allInResolve();
+        else if (mainCount() && done / n >= 0.6 && waited > 9000) allInResolve();
+        else if (n && S.slow.length && quickDone >= quick.length && (mainCount() || waited > 15000)) allInResolve();
     };
     const slowTimer = setInterval(progress, 1000);
     // Whatever state the animation reached, end on the results page with nothing left over.
@@ -417,7 +487,7 @@ function discoverFlow(seq) {
         }
         finishing = true;
         setFill(100);
-        preloadCovers(S.results.slice(0, 80).filter(r => r.coverUrl));
+        preloadCovers(filtered().slice(0, 80).filter(r => r.coverUrl));
         // The results page is drawn now, hidden behind the bar.
         history.pushState(null, '', resultsUrl());
         drawNav('/results');
@@ -512,9 +582,29 @@ function focusHeading() { const h = $('#rhead'); if (h) h.focus({ preventScroll:
 // ── Results ──────────────────────────────────────────────────────────────────
 const view = () => S.view || prefs.view || (app.settings && app.settings.searching.view) || 'shelf';
 
+// The main list holds real matches. "Other results" (r.aside, set by the server) holds results that share no word
+// with the search and sources that always go there (Internet Archive): a drop-down under the main list, never a
+// best match.
+const mainCount = () => S.results.reduce((n, r) => n + (r.aside ? 0 : 1), 0);
+const asideList = () => keepByFilters(S.results.filter(r => r.aside));
+function keepByFilters(results) {
+    const f = S.f;
+    return results.filter(r => {
+        const fmt = String(r.format || '').toLowerCase();
+        if (f.fmt !== 'all' && fmt !== f.fmt) return false;
+        if (S.mode !== 'audiobooks') {
+            if (f.link === 'direct' && !['direct', 'pending'].includes(r.linkType)) return false;
+        } else {
+            if (f.len === 'unabridged' && r.abridged === true) return false;
+            if (f.len === 'abridged' && r.abridged === false) return false;
+            if (f.narrator && !String(r.narrator || '').toLowerCase().includes(f.narrator.toLowerCase())) return false;
+        }
+        return true;
+    });
+}
 function filtered() {
     const f = S.f;
-    let list = S.results.filter(r => {
+    let list = S.results.filter(r => !r.aside).filter(r => {
         const fmt = String(r.format || '').toLowerCase();
         if (f.fmt !== 'all' && fmt !== f.fmt) return false;
         if (S.mode !== 'audiobooks') {
@@ -532,7 +622,7 @@ function filtered() {
     if (f.sort === 'az') list = list.slice().sort((a, b) => String(a.title).localeCompare(String(b.title)));
     return list;
 }
-const bestId = () => (S.results[0] || {}).id;
+const bestId = () => (S.results.find(r => !r.aside) || {}).id;
 
 function current(list) {
     let r = list.find(x => x.id === S.sel);
@@ -563,7 +653,7 @@ function renderResults({ hidden = false } = {}) {
     const list = filtered();
     const r = current(list);
     const audio = S.mode === 'audiobooks';
-    drawn = { hd: heading(list), fl: filters(phone), nb: needsBanner(), bd: body(list, r, view(), phone) };
+    drawn = { hd: heading(list), fl: filters(phone), nb: needsBanner(), bd: body(list, r, view(), phone), as: asideView(phone) };
     const html = `<div class="results${phone ? ' phone' : ''}${audio ? ' audio' : ''}" id="results"${hidden ? ' style="visibility:hidden"' : ''}>
         <main class="page rpage">
         ${resultsBar(phone)}
@@ -573,6 +663,7 @@ function renderResults({ hidden = false } = {}) {
         ${drawn.fl}
         ${phone ? drawn.nb || NO_NEEDS : ''}
         <div id="rbody">${drawn.bd}</div>
+        <div id="raside">${drawn.as}</div>
         ${moreLinks(phone)}
         </main></div>`;
     const existing = $('#results');
@@ -581,6 +672,7 @@ function renderResults({ hidden = false } = {}) {
     if (r) applyPalette(r); else setBg('var(--glow-home)');
     $('#rq', page).value = S.q;
     $('#rform', page).addEventListener('submit', e => { e.preventDefault(); const q = $('#rq').value.trim(); if (q) searchAgain(q, null); });
+    queueVisible();
     return page;
 }
 // Many small updates (each library answering, each link found) are drawn together, at most every 150 ms.
@@ -594,7 +686,7 @@ function refreshResults() {
     const page = $('#results');
     if (!page || location.pathname !== '/results') return;
     const list = filtered(), r = current(list), phone = isPhone();
-    const next = { hd: heading(list), fl: filters(phone), nb: needsBanner(), bd: body(list, r, view(), phone) };
+    const next = { hd: heading(list), fl: filters(phone), nb: needsBanner(), bd: body(list, r, view(), phone), as: asideView(phone) };
     const ae = document.activeElement;
     if (next.hd !== drawn.hd) { const h = $('.rhead-wrap', page); if (h) h.outerHTML = next.hd; if (ae && ae.id === 'rhead') $('#rhead', page).focus({ preventScroll: true }); }
     if (next.fl !== drawn.fl) {
@@ -608,7 +700,13 @@ function refreshResults() {
         $('#rbody', page).innerHTML = next.bd;
         if (focusSel) { const el = $(`#rbody [data-id="${CSS.escape(focusSel)}"]`); if (el) el.focus({ preventScroll: true }); }
     }
+    if (next.as !== drawn.as) {
+        const keep = ae && ae.closest('#raside') ? (ae.dataset.act === 'aside' ? '[data-act="aside"]' : ae.dataset.id ? `[data-id="${CSS.escape(ae.dataset.id)}"][data-act="${ae.dataset.act}"]` : '') : '';
+        const as = $('#raside', page); if (as) as.innerHTML = next.as;
+        if (keep) { const el = $('#raside ' + keep, page); if (el) el.focus({ preventScroll: true }); }
+    }
     drawn = next;
+    queueVisible();
     if (r) applyPalette(r);
     // A results address opened directly skips Discover's reveal, so it settles once the first card is there.
     if (S.settleOnce && $('.rcard', page) && scrollY < 8) { S.settleOnce = false; settle(page, true); }
@@ -631,7 +729,7 @@ const viewBtns = () => [['shelf', 'Shelf view', 'shelf'], ['list', 'List view', 
 
 function heading(list) {
     const audio = S.mode === 'audiobooks';
-    const n = S.results.length, total = S.sources.length, answered = S.answered.length;
+    const n = mainCount(), total = S.sources.length, answered = S.answered.length;
     const qcol = QCOL[S.mode] || QCOL.ebooks;
     let title;
     if (S.searching && !n) title = `Searching for <span class="serif" style="color:${qcol}">“${esc(S.q)}”</span>`;
@@ -643,19 +741,22 @@ function heading(list) {
     else if (total && answered < total) parts.push(`${answered} of ${total} libraries answered`);
     if (audio && !(total && answered < total)) {
         const bySrc = {};
-        for (const r of S.results) bySrc[srcName(r.source)] = (bySrc[srcName(r.source)] || 0) + 1;
+        for (const r of S.results) if (!r.aside) bySrc[srcName(r.source)] = (bySrc[srcName(r.source)] || 0) + 1;
         parts.push(Object.entries(bySrc).sort((a, b) => b[1] - a[1]).map(([s, k]) => `${k} from ${s}`).join(' · '));
     }
     if (S.toResolve && pending > 0) parts.push(`finding direct links ${S.resolved}/${S.toResolve}`);
-    // Libraries that ran out of time or failed are named, so a thin result list has an explanation.
-    const missed = Object.entries(S.status).filter(([, st]) => st === 'timeout' || st === 'error').map(([k]) => LIBS[k] || k);
-    if (missed.length && !S.searching) parts.push(`${missed.join(', ')} failed or ran out of time`);
+    // Libraries that ran out of time or failed are named, with the reason each gave, so a thin result list has an
+    // explanation (and "nothing found" always means the libraries answered and found nothing).
+    const missed = Object.keys(S.status).filter(k => S.status[k] === 'timeout' || S.status[k] === 'error');
+    const showMissed = missed.length && (!S.searching || quickIn());
     const progress = total ? (answered / total) * (S.toResolve ? 0.5 + 0.5 * S.resolved / S.toResolve : 1) : 0;
     const busy = (total && answered < total) || pending > 0 || S.searching;
     if (n && list.length < n) parts.push(`${list.length} shown`);
+    const fails = showMissed ? `<details class="rfail"${S.failOpen ? ' open' : ''}><summary>${missed.length === 1 ? esc(LIBS[missed[0]] || missed[0]) : missed.length + ' libraries'} failed or ran out of time · why</summary>
+        <ul>${missed.map(k => `<li><b>${esc(LIBS[k] || k)}</b>${esc(S.errors[k] || (S.status[k] === 'timeout' ? 'ran out of time' : 'failed without a reason'))}</li>`).join('')}</ul></details>` : '';
     return `<div class="rhead-wrap"><h1 class="rhead" id="rhead" tabindex="-1">${title}</h1>
         ${parts.filter(Boolean).length ? `<span class="rmeta">${parts.filter(Boolean).join(' · ')}</span>` : ''}
-        ${busy ? `<div class="rprog" role="progressbar" aria-label="Search progress" aria-valuenow="${Math.round(progress * 100)}" aria-valuemin="0" aria-valuemax="100"><div style="width:${Math.max(4, Math.round(progress * 100))}%"></div></div>` : ''}</div>`;
+        ${busy ? `<div class="rprog" role="progressbar" aria-label="Search progress" aria-valuenow="${Math.round(progress * 100)}" aria-valuemin="0" aria-valuemax="100"><div style="width:${Math.max(4, Math.round(progress * 100))}%"></div></div>` : ''}${fails}</div>`;
 }
 
 // A hidden stand-in, so a banner that turns up while the page is open has a place to land.
@@ -679,17 +780,20 @@ function filters(phone) {
     }
     if (view() === 'list') out += `<label class="fsel sort">SORT <span class="selwrap"><select data-act="sort" aria-label="Sort">${[['best', 'Best match'], ['size', 'Largest file'], ['new', 'Newest'], ['az', 'A to Z']].map(([v, t]) => `<option value="${v}"${f.sort === v ? ' selected' : ''}>${t.toUpperCase()}</option>`).join('')}</select>${chevron(14)}</span></label>`;
     else if (!phone) out += `<span class="key">${(audio ? ['magnet', 'direct', 'page'] : ['direct', 'page']).map(k => `<span><i style="background:${LINK[k].ring}"></i>${LINK[k].short || LINK[k].text}</span>`).join('')}</span>`;
+    out += genButton();
     return `<div class="filters${phone ? ' hscroll' : ''}">${out}</div>`;
 }
 
 function body(list, r, v, phone) {
-    if (!S.results.length) {
+    if (!mainCount()) {
         if (S.searching) return `<div class="empty"><b>Asking the libraries…</b><span>Results show up here as they answer.</span></div>`;
+        const other = S.results.length;
+        if (other) return `<div class="empty"><b>No match in the libraries</b><span>${other} other result${other === 1 ? '' : 's'} below share${other === 1 ? 's' : ''} no word with your search, or come from Internet Archive.${Object.keys(S.errors).length ? ' Some libraries failed: see why above.' : ''}</span></div>`;
         // Every tab but the two book ones has only drop-in scrapers and plugins: with none switched on there is nobody to ask.
         if (!['ebooks', 'audiobooks'].includes(S.mode) && S.finished && !S.sources.length && !S.error) return `<div class="empty"><b>No ${esc(modeLabel(S.mode).toLowerCase())} sources are switched on</b><span>Switch one on in the admin panel under Libraries, or add a scraper file or a qBittorrent plugin. The sites below still work.</span></div>`;
         return `<div class="empty"><b>Nothing found${S.error ? '' : ' in the libraries'}</b><span>${S.error ? esc(S.error) : 'Try other words, or one of the sites below.'}</span></div>`;
     }
-    if (!list.length) return `<div class="empty"><b>Nothing matches these filters</b><span>${S.results.length} result${S.results.length === 1 ? '' : 's'} are hidden by the filters above.</span><button type="button" class="btn outline sm" data-act="clear-filters">Show everything</button></div>`;
+    if (!list.length) return `<div class="empty"><b>Nothing matches these filters</b><span>${mainCount()} result${mainCount() === 1 ? '' : 's'} are hidden by the filters above.</span><button type="button" class="btn outline sm" data-act="clear-filters">Show everything</button></div>`;
     if (v === 'list') return listView(list, phone);
     return shelfView(list, r, phone) + card(r, list, phone);
 }
@@ -802,7 +906,8 @@ function linkPill(r, small) {
 function ctaState(r) {
     const d = S.dl[r.id];
     if (d) {
-        if (d.state === 'queued' || d.state === 'waiting') return { text: d.wait === 'slot' ? 'Waiting for a free slot' : d.wait === 'vpn' ? 'Waiting for the VPN tunnel' : 'Queued on the server', cls: 'st-queued' };
+        if (d.state === 'queued' || d.state === 'waiting') return { text: d.wait === 'slot' ? 'Waiting for a free slot' : d.wait === 'vpn' ? 'Waiting for the VPN tunnel' : d.wait === 'space' ? 'Waiting for space' : 'Queued on the server', cls: 'st-queued' };
+        if (d.state === 'downloading' && (d.wait === 'peers' || d.wait === 'space')) return { text: d.wait === 'peers' ? 'Looking for peers…' : 'Waiting for space', cls: 'st-queued' };
         if (d.state === 'downloading') { const p = Math.round((d.progress || 0) * 100); return { text: `Downloading · ${p}%`, cls: 'st-dl', style: `background:linear-gradient(90deg,#5EEAB4 ${p}%,#D9D4FF ${p}%)` }; }
         if (d.state === 'renaming') return { text: 'Renaming and filing…', cls: 'st-ren' };
         if (d.state === 'done' && d.shelfId) return app.settings && app.settings.saving.allow ? { text: d.saved ? 'Saved to this device ✓' : 'Save to this device', cls: 'st-save', act: 'save' } : { text: 'On the shelf ✓', cls: 'st-on', act: 'goshelf' };
@@ -825,7 +930,8 @@ function card(r, list, phone) {
     const tsize = phone ? (t.length > 40 ? 30 : t.length > 22 ? 36 : 46) : (t.length > 48 ? 44 : t.length > 28 ? 56 : 76);
     const magnetBtns = r.linkType === 'magnet' ? `<div class="rc-mag"><button type="button" class="btn outline-ink" data-act="magnet" data-id="${esc(r.id)}">Magnet link</button><button type="button" class="btn outline-ink" data-act="torrent" data-id="${esc(r.id)}">Torrent file</button></div>` : '';
     const openBtn = page && r.linkType !== 'page' ? `<a class="iconbtn ink" href="${esc(page)}" target="_blank" rel="noopener noreferrer" aria-label="Open the source page" title="Open the source page">${icon('ext', phone ? 22 : 26, 2)}</a>` : '';
-    const fail = S.dl[r.id] && S.dl[r.id].state === 'failed' ? `<span class="rc-err">${esc(S.dl[r.id].error || 'The download failed')}</span>` : '';
+    const fail = S.dl[r.id] && S.dl[r.id].state === 'failed' ? `<span class="rc-err">${esc(S.dl[r.id].error || 'The download failed')}</span>`
+        : r.linkError && !r.directUrl && !r.magnet ? `<span class="rc-err">No file link: ${esc(r.linkError)}</span>` : '';
     const chips = [...(audio ? [r.length, r.abridged === true ? 'abridged' : r.abridged === false ? 'unabridged' : '', r.bitrate] : []), seedsText(r)].filter(Boolean);
     // A torrent's own name (qBittorrent plugins): the title above is read from it, and may be a guess.
     const rel = r.release && r.release !== r.title ? `<span class="rc-rel" title="${esc(r.release)}">${esc(r.release)}</span>` : '';
@@ -882,30 +988,49 @@ function listView(list, phone) {
     const audio = S.mode === 'audiobooks', best = bestId();
     // A page of 50, with "Show more", so long result lists stay quick and short.
     const shown = S.listN || 50;
-    const rows = list.slice(0, shown).map(r => {
-        const lt = LINK[r.linkType] || LINK.page;
-        const pill = `<span class="pill${phone ? ' sm' : ''}" style="background:${lt.dbg};color:${lt.dfg}"><span class="d" style="background:${lt.ring}"></span>${esc(lt.short || lt.text)}</span>`;
-        const fmt = esc(String(r.format || '?').toUpperCase());
-        // Torrents show their own name (which release it is) and seeds; the phone row has the seeds below.
-        const meta = esc([metaLine(r), r.release && r.release !== r.title ? r.release : '', phone ? '' : seedsText(r)].filter(Boolean).join(' · '));
-        const bm = r.id === best ? '<span class="bm">Best match</span>' : '';
-        const b = rowButtons(r, phone);
-        const cls = `lrow${r.id === best ? ' best' : ''}${r.onShelf ? ' onshelf' : ''}`;
-        const onshelf = r.onShelf && r.fileAs ? `<span class="lpath">On the shelf · ${privPath(fileAsShown(r))}</span>` : '';
-        if (phone) return `<article class="${cls} ph" data-row>
-            <div class="lph-top">${thumb(r, true)}<div class="lbook"><b>${esc(r.title)}</b><span>${meta}</span>${bm}${onshelf}</div></div>
-            <div class="lph-meta"><span class="lfmt">${fmt}</span><span class="lsz">${esc([size(r.filesize), r.length, seedsText(r)].filter(Boolean).join(' · '))}</span><span class="lsrc">${esc(srcName(r.source))}</span>${pill}</div>
-            <div class="lph-btns">${b.main}${b.open}</div>${b.mag ? `<div class="lph-mag">${b.mag}</div>` : ''}</article>`;
-        return `<article class="${cls}" data-row>
-            ${thumb(r, false)}
-            <div class="lbook"><b>${esc(r.title)}${bm}</b><span>${meta}</span>${onshelf}</div>
-            <span class="lfmt">${fmt}</span><span class="lsz">${esc(size(r.filesize) || '?')}</span>
-            ${audio ? `<span class="llen">${esc(r.length || '')}</span>` : ''}
-            <span class="lsrc">${esc(srcName(r.source))}</span><span class="llink">${pill}</span>
-            <span class="lact">${audio ? `<span class="lact-top">${b.main}${b.open}</span>${b.mag}` : b.main + b.open}</span></article>`;
-    }).join('');
+    const rows = list.slice(0, shown).map(r => rowHtml(r, phone, best)).join('');
     const head = phone ? '' : `<div class="lhead" aria-hidden="true"><span class="c-th"></span><span class="c-book">${audio ? 'Listen' : S.mode === 'movies' ? 'Film' : S.mode === 'ebooks' ? 'Book' : 'Title'}</span><span class="c-fmt">Format</span><span class="c-sz">Size</span>${audio ? '<span class="c-len">Length</span>' : ''}<span class="c-src">From</span><span class="c-link">Link</span><span class="c-act"></span></div>`;
     return `<section class="list${audio ? ' audio' : ''}" aria-label="Results">${head}${rows}${list.length > shown ? `<div class="lmore"><span class="desc">${shown} of ${list.length}</span><button type="button" class="btn outline sm" data-act="listmore">Show ${Math.min(50, list.length - shown)} more</button></div>` : ''}</section>`;
+}
+function rowHtml(r, phone, best) {
+    const audio = S.mode === 'audiobooks';
+    const lt = LINK[r.linkType] || LINK.page;
+    const pill = `<span class="pill${phone ? ' sm' : ''}" style="background:${lt.dbg};color:${lt.dfg}"><span class="d" style="background:${lt.ring}"></span>${esc(lt.short || lt.text)}</span>`;
+    const fmt = esc(String(r.format || '?').toUpperCase());
+    // Torrents show their own name (which release it is) and seeds; the phone row has the seeds below.
+    const meta = esc([metaLine(r), r.release && r.release !== r.title ? r.release : '', phone ? '' : seedsText(r)].filter(Boolean).join(' · '));
+    const bm = r.id === best ? '<span class="bm">Best match</span>' : '';
+    const b = rowButtons(r, phone);
+    const cls = `lrow${r.id === best ? ' best' : ''}${r.onShelf ? ' onshelf' : ''}`;
+    const onshelf = r.onShelf && r.fileAs ? `<span class="lpath">On the shelf · ${privPath(fileAsShown(r))}</span>` : '';
+    if (phone) return `<article class="${cls} ph" data-row>
+        <div class="lph-top">${thumb(r, true)}<div class="lbook"><b>${esc(r.title)}</b><span>${meta}</span>${bm}${onshelf}</div></div>
+        <div class="lph-meta"><span class="lfmt">${fmt}</span><span class="lsz">${esc([size(r.filesize), r.length, seedsText(r)].filter(Boolean).join(' · '))}</span><span class="lsrc">${esc(srcName(r.source))}</span>${pill}</div>
+        <div class="lph-btns">${b.main}${b.open}</div>${b.mag ? `<div class="lph-mag">${b.mag}</div>` : ''}</article>`;
+    return `<article class="${cls}" data-row>
+        ${thumb(r, false)}
+        <div class="lbook"><b>${esc(r.title)}${bm}</b><span>${meta}</span>${onshelf}</div>
+        <span class="lfmt">${fmt}</span><span class="lsz">${esc(size(r.filesize) || '?')}</span>
+        ${audio ? `<span class="llen">${esc(r.length || '')}</span>` : ''}
+        <span class="lsrc">${esc(srcName(r.source))}</span><span class="llink">${pill}</span>
+        <span class="lact">${audio ? `<span class="lact-top">${b.main}${b.open}</span>${b.mag}` : b.main + b.open}</span></article>`;
+}
+
+// ── Other results ────────────────────────────────────────────────────────────
+// A drop-down under the results: Internet Archive's results and anything sharing no word with the search. Closed
+// until opened; its rows work like the list's (download, open, magnet).
+function asideView(phone) {
+    const all = S.results.filter(r => r.aside);
+    if (!all.length) return '';
+    const srcs = [...new Set(all.filter(r => r.aside === 'source').map(r => srcName(r.source)))];
+    const loose = all.some(r => r.aside === 'unrelated');
+    const what = [srcs.join(', '), loose ? 'results that share no word with your search' : ''].filter(Boolean).join(' and ');
+    const list = asideList(), shown = list.slice(0, S.asideN), audio = S.mode === 'audiobooks';
+    const inner = !S.asideOpen ? '' : list.length
+        ? `<section class="list${audio ? ' audio' : ''}" id="aside-list" aria-label="Other results">${shown.map(r => rowHtml(r, phone, '')).join('')}${list.length > shown.length ? `<div class="lmore"><span class="desc">${shown.length} of ${list.length}</span><button type="button" class="btn outline sm" data-act="asidemore">Show ${Math.min(30, list.length - shown.length)} more</button></div>` : ''}</section>`
+        : `<div class="empty" id="aside-list"><b>Hidden by the filters above</b></div>`;
+    return `<section class="aside${phone ? ' ph' : ''}"><button type="button" class="aside-h" data-act="aside" aria-expanded="${S.asideOpen}" aria-controls="aside-list">
+        <span class="aside-t">Other results · ${all.length}</span><span class="aside-s">${esc(what)}</span>${chevron(16)}</button>${inner}</section>`;
 }
 function stackRows(page, delay = 0) {
     let n = 0;
@@ -947,6 +1072,7 @@ function select(id, sound = true) {
     $('#rbody').innerHTML = drawn.bd;
     const r = list.find(x => x.id === id);
     if (r) applyPalette(r);
+    queueVisible();
     anim($('.pulled .cover'), [{ opacity: 0.15, transform: 'translateY(40px) rotate(-1deg) scale(0.94)' }, { opacity: 1, transform: 'rotate(-4deg)' }], { duration: 480 });
     $$('.rcard > *').forEach((el, n) => anim(el, [{ opacity: 0.2, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], { duration: 320, delay: n * 30 }));
 }
@@ -1001,6 +1127,15 @@ function onClick(e) {
         }
         case 'step': return step(Number(t.dataset.v));
         case 'listmore': S.listN = (S.listN || 50) + 50; return refreshResults();
+        case 'aside': S.asideOpen = !S.asideOpen; return refreshResults();
+        case 'asidemore': S.asideN += 30; return refreshResults();
+        case 'general': {
+            prefs.general = !generalOn();
+            // On the results page the switch searches again; on Discover it is used by the next search.
+            if (location.pathname === '/results' && S.q) return searchAgain(S.q, S.adv);
+            $$('[data-act="general"]').forEach(b => { b.setAttribute('aria-pressed', generalOn()); b.textContent = `General torrent search · ${generalOn() ? 'on' : 'off'}`; });
+            return;
+        }
         case 'pick': return select(id);
         case 'dl': return download(id);
         case 'retry': return retry(id);
@@ -1010,8 +1145,9 @@ function onClick(e) {
         case 'magnet': return (async () => {
             const r = S.results.find(x => x.id === id);
             // AudiobookBay magnets are fetched on first use.
-            if (r && !r.magnet) { const x = await api('/resolve?id=' + encodeURIComponent(id)).catch(() => ({})); if (x.magnet) r.magnet = x.magnet; }
-            if (r && r.magnet) copy(r.magnet, 'Magnet link copied'); else toast('No magnet link for this one yet');
+            let why = '';
+            if (r && !r.magnet) { const x = await api('/resolve?id=' + encodeURIComponent(id)).catch(e => ({ error: e.message })); if (x.magnet) r.magnet = x.magnet; why = x.error || ''; }
+            if (r && r.magnet) copy(r.magnet, 'Magnet link copied'); else toast(why ? 'No magnet link: ' + why : 'No magnet link for this one yet', { ms: 7000 });
         })();
         case 'torrent': return torrent(id);
     }
@@ -1139,9 +1275,9 @@ function syncJobs(jobs) {
     for (const j of jobs || []) {
         if (!j.resultId) continue;
         const d = S.dl[j.resultId] || (S.dl[j.resultId] = { title: j.title });
-        const before = d.state + '|' + Math.round((d.progress || 0) * 20);
+        const before = d.state + '|' + d.wait + '|' + Math.round((d.progress || 0) * 20);
         Object.assign(d, { jobId: j.id, state: j.state, progress: j.progress, wait: j.wait, error: j.error });
-        if (before !== d.state + '|' + Math.round((d.progress || 0) * 20)) redrawCta(j.resultId);
+        if (before !== d.state + '|' + d.wait + '|' + Math.round((d.progress || 0) * 20)) redrawCta(j.resultId);
     }
 }
 function jobDone(ev) {

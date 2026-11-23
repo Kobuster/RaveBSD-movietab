@@ -2,6 +2,7 @@
 // RaveBSD cannot route itself through Gluetun (that is network_mode in compose). When "Send everything
 // through Gluetun" is on, RaveBSD checks the tunnel every minute and, if it drops and "Stop if the tunnel
 // drops" is on, pauses searching and downloading until it is back.
+import fs from 'node:fs';
 import { settings } from './config.js';
 
 export const vpn = { up: null, checkedAt: 0, ip: '', country: '', city: '', region: '', org: '', port: 0, error: '' };
@@ -21,10 +22,20 @@ async function call(p, init = {}) {
     return res.json().catch(() => ({}));
 }
 
+// RaveBSD shares Gluetun's network (network_mode: "service:gluetun"). When Gluetun's container restarts by itself,
+// RaveBSD is left in the old, empty network: no site answers, Gluetun's control server on localhost never answers,
+// and only restarting RaveBSD puts it into the new one. So once the control server has answered at least once (its
+// address is right), LOST_CHECKS checks in a row that cannot even connect make RaveBSD exit; Docker (restart:
+// unless-stopped) starts it again inside Gluetun's new network. Only in a container: elsewhere nobody would restart it.
+const LOST_CHECKS = 3;
+let reachedOnce = false, lostChecks = 0;
+const inContainer = () => { try { return fs.existsSync('/.dockerenv') || !!process.env.BROWSER_IN_CONTAINER; } catch (e) { return false; } };
+
 export async function checkVpn() {
     const was = vpn.up;
     try {
         const st = await call('/v1/vpn/status');
+        reachedOnce = true; lostChecks = 0;
         vpn.up = st.status === 'running';
         const ip = await call('/v1/publicip/ip').catch(() => ({}));
         vpn.ip = ip.public_ip || ''; vpn.country = ip.country || ''; vpn.city = ip.city || ''; vpn.region = ip.region || ''; vpn.org = ip.organization || '';
@@ -36,6 +47,10 @@ export async function checkVpn() {
     } catch (e) {
         vpn.up = false;
         vpn.error = e.cause && e.cause.code ? 'Could not reach the control server' : e.message;
+        if (e.cause && e.cause.code && reachedOnce && inContainer() && ++lostChecks >= LOST_CHECKS) {
+            console.error(`Gluetun's control server has not answered ${LOST_CHECKS} times in a row (${e.cause.code}): the network RaveBSD shares with Gluetun is gone. Exiting so Docker restarts RaveBSD inside Gluetun's new network.`);
+            setTimeout(() => process.exit(1), 500);
+        }
     }
     vpn.checkedAt = Date.now();
     if (was !== vpn.up) onChange(vpn);

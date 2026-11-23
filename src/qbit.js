@@ -93,12 +93,14 @@ export const stopTorrent = hash => startStop('stop', 'pause', hash);
 export const startTorrent = hash => startStop('start', 'resume', hash);
 
 // Set once per start of RaveBSD: qBittorrent reserves a torrent's whole size as it starts (so a full disk stops it at
-// the beginning, not at 90 %), and downloads one torrent at a time (the rest wait in its queue).
+// the beginning, not at 90 %), and downloads one torrent at a time (the rest wait in its queue). A torrent without
+// any activity for a minute (dead: no peers, or still looking for its file list) does not count towards that one
+// slot, so it cannot hold up every torrent behind it (dont_count_slow_torrents, slow_torrent_inactive_timer).
 let prefsDone = false;
 export async function ensurePrefs() {
     if (prefsDone) return;
     try {
-        await call('/api/v2/app/setPreferences', { form: { json: JSON.stringify({ preallocate_all: true, queueing_enabled: true, max_active_downloads: 1 }) } });
+        await call('/api/v2/app/setPreferences', { form: { json: JSON.stringify({ preallocate_all: true, queueing_enabled: true, max_active_downloads: 1, dont_count_slow_torrents: true, slow_torrent_inactive_timer: 60 }) } });
         prefsDone = true;
     } catch (e) { console.warn('Could not set qBittorrent\'s preferences: ' + e.message); }
 }

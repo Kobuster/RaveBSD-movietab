@@ -23,12 +23,35 @@ let chain = Promise.resolve(); // one browser job at a time: a profile can only 
 const playwright = () => import('playwright').catch(() => null);
 // page.content() waits for a navigation in progress, forever if the page never finishes loading.
 const htmlOf = page => Promise.race([page.content().catch(() => ''), new Promise(ok => setTimeout(() => ok(''), 5000).unref())]);
-// A job that hangs (a page that never settles) must not block every later one, so each gets at most 60 s
-// and then answers with fallback. ponytail: the stuck page stays open until the browser idles out.
+// A job that hangs (a page that never settles, a browser that stopped answering) must not block every later one:
+// after HANG_MS it answers with fallback and the browser is started afresh, since a browser that hung once tends to
+// hang again (and it is only closed for idleness after 5 minutes without any use, which never comes while searching).
+const HANG_MS = 45e3;
 const queue = (fn, fallback = null) => {
-    const run = () => Promise.race([fn(), new Promise(ok => setTimeout(() => { console.warn('Background browser job took over 60 s, skipped'); ok(fallback); }, 60e3).unref())]);
+    const run = () => new Promise(resolve => {
+        let done = false;
+        const finish = v => { if (!done) { done = true; clearTimeout(timer); resolve(v); } };
+        const timer = setTimeout(() => {
+            if (done) return;
+            done = true;
+            console.warn(`Background browser job took over ${HANG_MS / 1000} s: starting the browser afresh`);
+            resolve(resetBrowser().then(() => fallback, () => fallback));
+        }, HANG_MS);
+        Promise.resolve().then(fn).then(finish, () => finish(fallback));
+    });
     const p = chain.then(run, run); chain = p.catch(() => {}); return p;
 };
+// Closes the browser so the next job starts a new one. Not while a person is passing a check in the Verify view.
+// The profile can only be open once, so the next start waits for the old browser to close (at most 15 s).
+let closing = null;
+function resetBrowser() {
+    if (verify) { console.warn('Background browser not restarted: a verification is open'); return Promise.resolve(); }
+    const old = ctx;
+    ctx = null; apiPage = null; clearTimeout(idleTimer);
+    if (!old) return Promise.resolve();
+    closing = Promise.race([old.close().catch(() => {}), new Promise(r => setTimeout(r, 15e3))]).finally(() => { closing = null; });
+    return closing;
+}
 
 // True when Playwright is installed AND its Chromium has been downloaded.
 export const browserAvailable = async () => {
@@ -67,6 +90,7 @@ async function launchBoth(pw, args, sandbox) {
     return pw.chromium.launchPersistentContext(profileDir, { ...opts, userAgent: chromeUa });
 }
 async function headlessContext() {
+    if (closing) await closing;
     if (!ctx) {
         const pw = await playwright();
         if (!pw) return null;
@@ -82,7 +106,8 @@ async function headlessContext() {
             }
         }
         if (!ctx) ctx = await launchBoth(pw, args, false);
-        ctx.on('close', () => { ctx = null; });
+        const mine = ctx;
+        ctx.on('close', () => { if (ctx === mine) { ctx = null; apiPage = null; } });
     }
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => { if (ctx && !verify) ctx.close().catch(() => {}); }, IDLE_CLOSE_MS);
@@ -250,7 +275,6 @@ export function stopVerification() {
 // Admin panel > System > Advanced > Background browser > Restart.
 export async function restartBrowser() {
     stopVerification();
-    if (ctx) await ctx.close().catch(() => {});
-    ctx = null;
+    await resetBrowser();
     return browserAvailable();
 }

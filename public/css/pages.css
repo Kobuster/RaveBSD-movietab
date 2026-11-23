@@ -634,3 +634,32 @@ pre.code { margin: 0; padding: 14px 16px; border-radius: 14px; background: #0807
 .ptab[aria-pressed="true"] { background: var(--paper); border-color: var(--paper); color: var(--ink); }
 .liberr { font-size: 13px; color: #FFB4A2; overflow-wrap: anywhere; }
 .linkbtn { border: 0; padding: 0; background: none; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
+
+/* Why libraries failed: under the results heading, open on demand */
+.rfail { flex: 1 0 100%; font: 400 13px var(--mono); color: var(--muted); }
+.rfail summary { cursor: pointer; width: fit-content; color: var(--peach); }
+.rfail summary:focus-visible { outline-offset: 4px; }
+.rfail ul { margin: 8px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.rfail li { overflow-wrap: anywhere; }
+.rfail li b { color: var(--paper); font-weight: 500; margin-right: 10px; }
+.results.phone .rfail { font-size: 12px; padding: 0 16px; }
+
+/* Other results: a drop-down under the main results (Internet Archive, results sharing no word with the search) */
+.aside { margin-top: 28px; display: flex; flex-direction: column; gap: 12px; }
+.aside.ph { margin-top: 22px; }
+.aside.ph .aside-h { margin: 0 16px; width: auto; }
+.aside-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; width: 100%; min-height: 56px; padding: 12px 20px; border-radius: 22px;
+    border: 1px dashed rgba(255,255,255,0.3); background: transparent; color: var(--paper); text-align: left; cursor: pointer; }
+.aside-h:hover { background: var(--card); }
+.aside-t { font: 700 17px var(--sans); }
+.aside-s { flex: 1 1 200px; font: 400 13px var(--mono); color: var(--muted); }
+.aside-h svg { flex: none; transition: transform .2s; }
+.aside-h[aria-expanded="true"] svg { transform: rotate(180deg); }
+.aside .lrow { opacity: 0.92; }
+
+/* General torrent search switch: in the filters row, and under the search bar on Discover */
+.fseg.gen button { text-transform: uppercase; }
+.fseg.gen button[aria-pressed="true"] { background: var(--paper); color: var(--ink); }
+.fseg.gen button[aria-pressed="true"]:focus-visible { outline-color: var(--ink); }
+.dgenrow { position: absolute; left: 0; right: 0; top: calc(44dvh + 150px); display: flex; justify-content: center; }
+.discover.phone .dgenrow { top: calc(44dvh + 170px); }

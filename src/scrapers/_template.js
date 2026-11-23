@@ -17,6 +17,8 @@ export default {
     colour: '#B7A4FF',
     // Optional: the longest one request may take, in milliseconds (default 20000, at most 60000).
     timeout: 20000,
+    // Optional: true puts every result in "Other results" on the page (for a loose search, like Internet Archive's).
+    aside: false,
 
     // Returns a list of results. Each needs a title; everything else is optional:
     //   author, year, language, format ('mp4'), filesize (bytes), length ('1 h 32 min'),

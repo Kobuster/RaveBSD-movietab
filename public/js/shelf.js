@@ -98,7 +98,7 @@ function phoneJob(j, x, cover) {
     const fmt = String(j.format || '').toUpperCase();
     if (j.state === 'queued') return `<article class="job waiting ph"><div class="job-t"><b>${esc(j.title)}</b><span class="jl1">${esc(fmt)} · ${j.wait === 'space' ? spaceWait(j) : j.wait === 'slot' ? 'waiting for a free slot' : j.wait === 'vpn' ? 'waiting for the VPN tunnel' : 'queued on the server'}</span></div>${x}</article>`;
     const ren = j.state === 'renaming';
-    const line = ren ? `${fmt} · renaming now` : j.wait === 'space' ? `${fmt} · ${spaceWait(j)}` : j.how === 'qbit' ? `${fmt} · ${size(j.speed) || '0 KB'}/s · ${p}%` : `${fmt} · ${j.total ? p + '% of ' + size(j.total) : size(j.bytes) || 'starting'}`;
+    const line = ren ? `${fmt} · renaming now` : j.wait === 'space' ? `${fmt} · ${spaceWait(j)}` : j.wait === 'peers' ? `${fmt} · looking for peers (no file list yet)` : j.how === 'qbit' ? `${fmt} · ${size(j.speed) || '0 KB'}/s · ${p}%` : `${fmt} · ${j.total ? p + '% of ' + size(j.total) : size(j.bytes) || 'starting'}`;
     const crumbs = `<div class="crumbs"><span style="color:${ren ? '#5EEAB4' : '#FFD54A'}">Download${ren ? ' ✓' : ''}</span><i aria-hidden="true">›</i><span style="${ren ? 'color:#FFD54A' : ''}">Rename</span><i aria-hidden="true">›</i><span>On the shelf</span></div>`;
     return `<article class="job ph${ren ? ' renaming' : ''}"><div class="job-h">${cover}<div class="job-t"><b>${esc(j.title)}</b><span class="jl1">${esc(line)}</span></div>${ren ? '' : x}</div>${crumbs}
         ${ren ? `<div class="slip sm">${j.originalName ? `<s>${esc(j.originalName)}</s>` : ''}<b>${privPath(fileAsFor(j))}</b></div>`
@@ -119,7 +119,7 @@ function jobCard(j) {
     const p = Math.round((j.progress || 0) * 100);
     let line, fill = '#FFD54A';
     if (j.how === 'qbit') {
-        line = j.wait === 'space' ? `qBittorrent · ${spaceWait(j)}` : `qBittorrent · ${size(j.speed) || '0 KB'}/s · ${plural(j.peers || 0, 'peer')}`;
+        line = j.wait === 'space' ? `qBittorrent · ${spaceWait(j)}` : j.wait === 'peers' ? 'qBittorrent · looking for peers: none has sent the file list yet (gives up after 30 minutes)' : `qBittorrent · ${size(j.speed) || '0 KB'}/s · ${plural(j.peers || 0, 'peer')}`;
         fill = 'linear-gradient(90deg,#2EE6F6,#4B63FF)';
     } else line = j.total ? `${size(j.bytes) || '0 KB'} of ${size(j.total)}${j.speed ? ' · ' + size(j.speed) + '/s' : ''}` : `${size(j.bytes) || 'Starting'}${j.speed ? ' · ' + size(j.speed) + '/s' : ''}`;
     return `<article class="job">${head}${steps(j)}

@@ -16,8 +16,10 @@
 //   /torrent?id=                                 the .torrent file for a resolved magnet result, from public torrent caches
 //
 // Adding a source:
-//   1. Write searchX(query, mode) that returns an array of results. Use get() for requests, and catch
-//      errors and return [] so one broken site never breaks a search.
+//   1. Write searchX(query, mode) that returns an array of results. Use fetchText()/fetchJson() for requests:
+//      they try again when a site is slow, drops the connection or sends a bot check. Return [] only when the site
+//      answered and found nothing; when it failed, throw (SourceError) with a short reason. The page shows that
+//      reason and the log keeps it, so a broken site is never mistaken for "nothing found".
 //   2. A result has: title, author, year, format, filesize (bytes), language, source (display name),
 //      downloadUrl, coverUrl. Optional: directUrl (a real file link), pageUrl (the source's own page, when
 //      downloadUrl is the file itself), magnet, infoHash, md5.
@@ -73,34 +75,32 @@ function isHttpUrl(u) {
 const LIBGEN_MIRRORS = ['https://libgen.li', 'https://libgen.bz', 'https://libgen.gl', 'https://libgen.la', 'https://libgen.vg'];
 const ANNAS_MIRRORS  = ['https://annas-archive.gl', 'https://annas-archive.pk', 'https://annas-archive.gd'];
 
-// Remembers which hosts have been failing. After 3 failures in a row a host is skipped for 5 minutes.
-// avgMs is a running average of response time, so faster hosts are tried first.
-const hostHealth = new Map(); // host -> { fails, coolUntil, avgMs }
-const HOST_COOLDOWN_MS = 5 * 60 * 1000;
+// Remembers how each host has been doing: a running average of its response time, and when it last failed.
+// Nothing is ever switched off: a host that just failed is only tried after the others, and the next search asks
+// it again (a mirror that failed once is often fine a moment later).
+const hostHealth = new Map(); // host -> { avgMs, failedAt, lastFailure }
+const RECENT_FAIL_MS = 5 * 60 * 1000;
 function noteHost(host, ok, ms, reason) {
-    const h = hostHealth.get(host) || { fails: 0, coolUntil: 0, avgMs: null };
-    if (ok) { h.fails = 0; h.avgMs = h.avgMs == null ? ms : h.avgMs * 0.7 + ms * 0.3; }
-    else {
-        if (reason) h.lastFailure = reason; // shown by mirrorDebug()
-        if (++h.fails >= 3) { h.coolUntil = Date.now() + HOST_COOLDOWN_MS; h.fails = 0; }
-    }
+    const h = hostHealth.get(host) || { avgMs: null, failedAt: 0 };
+    if (ok) { h.failedAt = 0; h.avgMs = h.avgMs == null ? ms : h.avgMs * 0.7 + ms * 0.3; }
+    else { h.failedAt = Date.now(); if (reason) h.lastFailure = reason; } // shown by mirrorDebug()
     hostHealth.set(host, h);
 }
 
-// Takes a mirror list and returns it best first: hosts on cooldown are dropped, hosts with known fast
-// responses go first, and ties keep the list order. Never returns an empty list.
+// Takes a mirror list and returns it best first: hosts that failed in the last few minutes go last (never out),
+// hosts with known fast responses go first, and ties keep the list order.
 export function rankMirrors(staticList, health, now = Date.now()) {
-    const ok = staticList
-        .map((u, i) => ({ host: u.replace(/^https:\/\//, ''), i }))
-        .filter(({ host }) => { const h = health.get(host); return !(h && h.coolUntil > now); });
-    if (!ok.length) return staticList.slice();
-    ok.sort((a, b) => {
-        const la = (health.get(a.host) || {}).avgMs, lb = (health.get(b.host) || {}).avgMs;
+    const recent = h => !!(h && h.failedAt && now - h.failedAt < RECENT_FAIL_MS);
+    const all = staticList.map((u, i) => ({ host: u.replace(/^https:\/\//, ''), i }));
+    all.sort((a, b) => {
+        const ha = health.get(a.host) || {}, hb = health.get(b.host) || {};
+        if (recent(ha) !== recent(hb)) return recent(ha) ? 1 : -1;
+        const la = ha.avgMs, lb = hb.avgMs;
         if ((la == null) !== (lb == null)) return la == null ? 1 : -1;
         if (la != null && la !== lb) return la - lb;
         return a.i - b.i;
     });
-    return ok.map(({ host }) => 'https://' + host);
+    return all.map(({ host }) => 'https://' + host);
 }
 
 // SLUM's live status sets the starting order (working mirrors first), then this server's own experience
@@ -146,10 +146,7 @@ export function fetchFirstValid(mirrors, buildUrl, validate, { ms = 7000, hedge 
 }
 
 export function mirrorDebug() {
-    return {
-        health: Object.fromEntries(hostHealth),
-        annasBlockedUntil: annasBlockedUntil ? new Date(annasBlockedUntil).toISOString() : null,
-    };
+    return { health: Object.fromEntries(hostHealth) };
 }
 
 const FORMAT_SCORE = {
@@ -203,38 +200,59 @@ export async function get(url, ms = 7000, extra = {}, init = {}) {
     } catch(e) { clearTimeout(t); throw e; }
 }
 
+// ── Requests that try again ─────────────────────────────────────────────────
+// A source failing is reported with a reason, never as "nothing found" (see runFullSearch and the page).
+export class SourceError extends Error {}
+const hostOf = u => { try { return new URL(u).host; } catch (e) { return 'the site'; } };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const whyFailed = (e, ms) => (e && (e.name === 'AbortError' || /aborted/i.test(e.message))) ? `no answer in ${Math.round(ms / 1000)} s`
+    : `could not be reached (${(e && e.cause && e.cause.code) || (e && e.message) || 'network error'})`;
+
+// One request that is tried again when the failure may pass: no answer in time, a dropped connection, a server
+// error (5xx) or 429, or a page check() says is the wrong one (a bot check, a homepage instead of results). Each
+// try gets more time than the last, all of them together stay within budget. A refusal (403, 404...) is final.
+// check(text, res): true when the page is the one asked for (an answer with no results counts), else a short
+// reason. accept(res): which statuses are an answer (default: 2xx). Resolves { text, res }, or throws SourceError
+// with the reason ("audiobookbay.lu: no answer in 9 s (3 tries)").
+export async function fetchText(url, { ms = 8000, budget = 25000, tries = 3, headers = {}, init = {}, check = () => true, accept = res => res.ok } = {}) {
+    const end = Date.now() + budget;
+    let reason = '', n = 0;
+    while (n < tries) {
+        const left = end - Date.now();
+        if (left < 1000) break;
+        const t = Math.min(left, Math.round(ms * (1 + 0.5 * n)));
+        n++;
+        try {
+            const res = await get(url, t, headers, init);
+            const text = await res.text();
+            if (res.status === 429 || res.status >= 500) reason = `answered ${res.status}`;
+            else if (!accept(res)) throw new SourceError(`${hostOf(url)} answered ${res.status}`);
+            else {
+                const v = check(text, res);
+                if (v === true) return { text, res };
+                reason = typeof v === 'string' && v ? v : 'sent a page that was not recognised';
+            }
+        } catch (e) {
+            if (e instanceof SourceError) throw e;
+            reason = whyFailed(e, t);
+        }
+        if (n < tries) await sleep(Math.min(600 * n, Math.max(0, end - Date.now() - 1000)));
+    }
+    throw new SourceError(`${hostOf(url)}: ${reason || 'did not answer in time'}${n > 1 ? ` (${n} tries)` : ''}`);
+}
+// fetchText for JSON APIs: a page that is not JSON (a bot check, an error page) counts as the wrong page.
+export async function fetchJson(url, opts = {}) {
+    let data;
+    const check = (t, res) => { try { data = JSON.parse(t); } catch (e) { return 'sent a page instead of data (a bot check or an error page)'; } return opts.check ? opts.check(data, res) : true; };
+    await fetchText(url, { ...opts, headers: { Accept: 'application/json', ...(opts.headers || {}) }, check });
+    return data;
+}
+
 // Resolves to fallback if p hasn't settled in ms, so one slow source drops
 // out of a merged result instead of holding up the rest.
 export const withDeadline = (p, ms, fallback) =>
     Promise.race([p, new Promise(r => setTimeout(() => r(fallback), ms))]);
 
-// Cache in front of expensive routes. produce() returns [response, cacheable]. Failed or empty results are
-// never cached, so a temporary outage does not stick. edgeGet/edgePut use the caches.default shim that
-// src/server.js defines.
-const edgeCache = () => (typeof caches !== 'undefined' ? caches.default : null);
-
-async function edgeGet(keyUrl) {
-    const cache = edgeCache();
-    if (!cache) return null;
-    try { return (await cache.match(new Request(keyUrl))) || null; } catch (e) { return null; }
-}
-
-function edgePut(keyUrl, ctx, ttlSec, res) {
-    const cache = edgeCache();
-    if (!cache) return;
-    const copy = new Response(res.clone().body, { headers: res.headers });
-    copy.headers.set('Cache-Control', 'public, max-age=' + ttlSec);
-    ctx.waitUntil(cache.put(new Request(keyUrl), copy).catch(() => {}));
-}
-
-export async function withEdgeCache(keyUrl, ctx, ttlSec, produce) {
-    const hit = await edgeGet(keyUrl);
-    if (hit) return hit;
-    const [res, cacheable] = await produce();
-    // cacheable can be a number: a shorter lifetime in seconds for a weaker result
-    if (cacheable) edgePut(keyUrl, ctx, typeof cacheable === 'number' ? cacheable : ttlSec, res);
-    return res;
-}
 
 function strip(s) {
     return (s || '')
@@ -416,7 +434,7 @@ async function searchLibgen(query, mode) {
     const html = found.text;
     const mirror = found.mirror;
 
-    if (!html) return [];
+    if (!html) throw new SourceError(found.challengedAll ? 'every LibGen mirror showed a bot check' : 'no LibGen mirror answered in time');
 
     const tStart = html.indexOf('id="tablelibgen"');
     const tEnd   = html.indexOf('</table>', tStart);
@@ -511,20 +529,23 @@ async function resolveLibgenLinks(results, topN = 8, skip = []) {
 
     const toResolve = results.slice(0, topN).filter(r => r.md5);
     await Promise.allSettled(toResolve.map(async r => {
+        const why = [];
         for (const adsMirror of adsMirrors) {
+            const host = adsMirror.replace(/^https:\/\//, ''), t0 = Date.now();
             try {
                 const adsUrl = `${adsMirror}/ads.php?md5=${r.md5.toLowerCase()}`;
-                const res = await get(adsUrl, 5000);
-                if (!res.ok) continue;
-                const html = await res.text();
+                const { text: html } = await fetchText(adsUrl, { ms: 7000, budget: 11000, tries: 2,
+                    check: t => /get\.php\?md5=/i.test(t) || 'sent a page without the download key' });
                 const keyMatch = html.match(/get\.php\?md5=[a-f0-9]+&(?:amp;)?key=([A-Za-z0-9]+)/i);
-                if (keyMatch) {
-                    r.directUrl   = `${adsMirror}/get.php?md5=${r.md5.toLowerCase()}&key=${keyMatch[1]}`;
-                    r.directReady = true;
-                    break;
-                }
-            } catch(e) { /* try next mirror */ }
+                if (!keyMatch) { why.push(`${host}: the download key could not be read`); continue; }
+                noteHost(host, true, Date.now() - t0);
+                r.directUrl   = `${adsMirror}/get.php?md5=${r.md5.toLowerCase()}&key=${keyMatch[1]}`;
+                r.directReady = true;
+                delete r._linkError;
+                return;
+            } catch(e) { noteHost(host, false, 0, e.message); why.push(e.message); }
         }
+        if (why.length) r._linkError = 'LibGen: ' + why.join('; ');
     }));
     return results;
 }
@@ -536,14 +557,12 @@ async function resolveLibgenLinks(results, topN = 8, skip = []) {
 async function searchRoyalLib(query, mode) {
     if (mode === 'audiobooks') return [];
     try {
-        const res = await get('https://royallib.com/search/', 7000, {
+        const { text: html } = await fetchText('https://royallib.com/search/', { ms: 8000, budget: 24000, headers: {
             'Content-Type': 'application/x-www-form-urlencoded',
-        }, {
+        }, init: {
             method: 'POST',
             body: `to=result&q=${encodeURIComponent(query)}`,
-        });
-        if (!res.ok) return [];
-        const html = await res.text();
+        } });
 
         // Books card: <li> rows of pp-btitle (link) + pp-bauthor (title attr or link text)
         const secStart = html.indexOf('id="pp-books"');
@@ -571,7 +590,7 @@ async function searchRoyalLib(query, mode) {
             });
         }
         return results;
-    } catch(e) { return []; }
+    } catch(e) { throw e instanceof SourceError ? e : new SourceError('RoyalLib: ' + e.message); }
 }
 
 const ROYALLIB_FORMAT_PREFS = ['epub', 'fb2', 'doc', 'rtf', 'txt', 'html'];
@@ -588,9 +607,7 @@ async function resolveRoyalLibLinks(results, topN = 8) {
     const toResolve = results.slice(0, topN).filter(r => r._bookPath);
     await Promise.allSettled(toResolve.map(async r => {
         try {
-            const res = await get(`https://royallib.com${r._bookPath}.html`, 7000);
-            if (!res.ok) return;
-            const html = await res.text();
+            const { text: html } = await fetchText(`https://royallib.com${r._bookPath}.html`, { ms: 8000, budget: 18000, tries: 2 });
 
             // The format spans come after the bv-dl-h label (not inside it), so the block ends at the
             // next section, bv-side, instead of the first </div>.
@@ -622,7 +639,7 @@ async function resolveRoyalLibLinks(results, topN = 8) {
                 const absolute = 'https:' + coverMatch[1];
                 if (isHttpUrl(absolute)) r.coverUrl = absolute;
             }
-        } catch(e) { /* leave unresolved, downloadUrl still works */ }
+        } catch(e) { r._linkError = 'RoyalLib: ' + e.message; } // the book page (downloadUrl) still works
     }));
     return results;
 }
@@ -635,11 +652,9 @@ async function resolveRoyalLibLinks(results, topN = 8) {
 // Anna's mirrors show a DDoS-Guard bot check, even from home connections, and it can escalate to a human
 // check that RaveBSD never tries to solve. Ways past it, in order: the background browser (it remembers a
 // check you passed in the Verify view), or a Cookie header pasted into settings (tied to the mirror, IP
-// and User-Agent, and it expires). When nothing works Anna's is skipped for 10 minutes and shown as unavailable.
-let annasBlockedUntil = 0;
+// and User-Agent, and it expires). When nothing works Anna's is shown as needing a check; every search still
+// asks it again, so it is back as soon as the check passes or the bot check lets this server through.
 let annasExpired = false;
-const ANNAS_BLOCK_MS = 10 * 60 * 1000;
-const ANNAS_PROBE_MS = 30 * 1000;
 const isDdosGuard = t => /<title>DDoS-Guard|\/\.well-known\/ddos-guard\//i.test(t);
 let annasNeedsVerify = false;
 export const annasStatus = async () => ({
@@ -664,16 +679,11 @@ export async function annasRecheck() {
     });
     const solved = !!html && !html.includes('ddg-captcha') && !isDdosGuard(html);
     annasNeedsVerify = !solved;
-    if (solved) annasBlockedUntil = 0;
     return solved;
 }
 
 async function searchAnnas(query, mode) {
     const unavailable = () => Object.assign([], { unavailable: true });
-    if (Date.now() < annasBlockedUntil) return unavailable();
-    // Claim the probe slot so concurrent searches don't all probe at once.
-    if (annasBlockedUntil) annasBlockedUntil = Date.now() + ANNAS_PROBE_MS;
-
     const a = creds.annas && creds.annas.cookie ? creds.annas : null;
     const mirrors = a ? [(a.mirror || ANNAS_MIRRORS[0]).replace(/\/+$/, '')] : await orderedMirrors('annas', ANNAS_MIRRORS);
     const headers = a ? { Cookie: a.cookie, ...(a.ua ? { 'User-Agent': a.ua } : {}) } : {};
@@ -686,7 +696,7 @@ async function searchAnnas(query, mode) {
         text => (text.includes('js-vim-focus') || text.includes('/md5/')) ? true : (isDdosGuard(text) ? 'challenged' : false),
         { ms: 8000, headers }
     );
-    if (found.mirror) { annasBlockedUntil = 0; annasExpired = false; annasNeedsVerify = false; return parseAnnasHtml(found.text, found.mirror); }
+    if (found.mirror) { annasExpired = false; annasNeedsVerify = false; return parseAnnasHtml(found.text, found.mirror); }
     if (found.challengedAll && !verifyWindowOpen()) {
         // Plain fetch is challenged: try the background browser, whose profile remembers a check the user
         // already passed. The code never tries to solve a human check itself.
@@ -695,12 +705,11 @@ async function searchAnnas(query, mode) {
             timeoutMs: 15000,
             isReady: t => (t.includes('js-vim-focus') || t.includes('/md5/')) && !isDdosGuard(t) || t.includes('ddg-captcha'),
         });
-        if (html && !html.includes('ddg-captcha') && !isDdosGuard(html)) { annasBlockedUntil = 0; annasExpired = false; annasNeedsVerify = false; return parseAnnasHtml(html, mirror); }
+        if (html && !html.includes('ddg-captcha') && !isDdosGuard(html)) { annasExpired = false; annasNeedsVerify = false; return parseAnnasHtml(html, mirror); }
         annasNeedsVerify = !!html;
     }
-    if (found.challengedAll) { if (a) annasExpired = true; annasBlockedUntil = Date.now() + ANNAS_BLOCK_MS; return unavailable(); }
-    annasBlockedUntil = 0; // plain outage, not a challenge: try again next search
-    return [];
+    if (found.challengedAll) { if (a) annasExpired = true; return unavailable(); }
+    throw new SourceError("no Anna's Archive mirror answered in time");
 }
 
 function parseAnnasHtml(html, mirror) {
@@ -780,38 +789,47 @@ function parseAnnasHtml(html, mirror) {
 
 // ── Internet Archive ────────────────────────────────────────────────────────
 
+// Internet Archive's search reads q over every field (descriptions, subjects, reviews), so with the words given as
+// they are and sorted by downloads, its most popular items came first whatever was searched. Here every word must
+// be in the title or the creator, and the order is the archive's own relevance.
+export function iaQuery(query) {
+    const words = normText(query).split(' ').filter(w => w.length > 1 || /\d/.test(w));
+    const key = words.filter(w => !STOP.has(w));
+    return (key.length ? key : words).slice(0, 12).map(w => `(title:${w} OR creator:${w})`).join(' AND ');
+}
+
 async function searchArchive(query, mode) {
     const mediaType = mode === 'audiobooks' ? 'audio' : 'texts';
-    const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(query)}+AND+mediatype:${mediaType}+AND+NOT+collection:(inlibrary+OR+printdisabled)+AND+NOT+access-restricted-item:true&fl[]=identifier,title,creator,year,format,downloads,language&sort[]=downloads+desc&rows=10&page=1&output=json`;
-    try {
-        const res = await get(url, 6000, { 'Accept': 'application/json' });
-        if (!res.ok) return [];
-        const data = await res.json();
-        const docs = (data.response && data.response.docs) || [];
-        // No fallback to formats[0]: the format field lists every file in the item (liner notes,
-        // torrents, thumbnails), so the first entry often showed the wrong type. Leave it blank and
-        // resolveArchiveLinks() below fills in the real one.
-        const preferred = mode === 'audiobooks'
-            ? ['MP3', 'VBR MP3', '128Kbps MP3', '64Kbps MP3', 'Ogg Vorbis', 'FLAC']
-            : ['EPUB', 'MOBI', 'PDF', 'Text', 'DjVu'];
-        return docs.map(doc => {
-            const formats = Array.isArray(doc.format) ? doc.format : [doc.format].filter(Boolean);
-            const best = preferred.find(f => formats.some(df => df && df.toLowerCase().includes(f.toLowerCase())));
-            return {
-                title:       doc.title || 'Unknown Title',
-                author:      Array.isArray(doc.creator) ? doc.creator.join(', ') : (doc.creator || ''),
-                year:        String(doc.year || ''),
-                format:      best ? best.toLowerCase() : '',
-                filesize:    0,
-                language:    Array.isArray(doc.language) ? doc.language[0] : (doc.language || ''),
-                source:      'Internet Archive',
-                downloadUrl: `https://archive.org/details/${doc.identifier || ''}`,
-                // Archive.org provides book covers via their thumbnail API
-                coverUrl: doc.identifier ? `https://archive.org/services/img/${doc.identifier}` : '',
-                identifier: doc.identifier || '',
-            };
-        });
-    } catch(e) { return []; }
+    const q = iaQuery(query);
+    if (!q) return [];
+    const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(q)}+AND+mediatype:${mediaType}+AND+NOT+collection:(inlibrary+OR+printdisabled)+AND+NOT+access-restricted-item:true&fl[]=identifier,title,creator,year,format,downloads,language&rows=10&page=1&output=json`;
+    const data = await fetchJson(url, { ms: 8000, budget: 24000, check: d => !!(d && d.response) || 'answered without search results (an error page)' });
+    const docs = (data.response && data.response.docs) || [];
+    // No fallback to formats[0]: the format field lists every file in the item (liner notes,
+    // torrents, thumbnails), so the first entry often showed the wrong type. Leave it blank and
+    // resolveArchiveLinks() below fills in the real one.
+    const preferred = mode === 'audiobooks'
+        ? ['MP3', 'VBR MP3', '128Kbps MP3', '64Kbps MP3', 'Ogg Vorbis', 'FLAC']
+        : ['EPUB', 'MOBI', 'PDF', 'Text', 'DjVu'];
+    return docs.map(doc => {
+        const formats = Array.isArray(doc.format) ? doc.format : [doc.format].filter(Boolean);
+        const best = preferred.find(f => formats.some(df => df && df.toLowerCase().includes(f.toLowerCase())));
+        return {
+            title:       (Array.isArray(doc.title) ? doc.title[0] : doc.title) || 'Unknown Title',
+            author:      Array.isArray(doc.creator) ? doc.creator.join(', ') : (doc.creator || ''),
+            year:        String(doc.year || ''),
+            format:      best ? best.toLowerCase() : '',
+            filesize:    0,
+            language:    Array.isArray(doc.language) ? doc.language[0] : (doc.language || ''),
+            source:      'Internet Archive',
+            downloadUrl: `https://archive.org/details/${doc.identifier || ''}`,
+            // Archive.org provides book covers via their thumbnail API
+            coverUrl: doc.identifier ? `https://archive.org/services/img/${doc.identifier}` : '',
+            identifier: doc.identifier || '',
+            // Always in "Other results" on the page (mostly podcasts and recordings, not the book itself).
+            aside: 'source',
+        };
+    });
 }
 
 // Turns an Internet Archive /details/ item into a direct /download/ file URL. The metadata endpoint
@@ -846,9 +864,7 @@ async function resolveArchiveLinks(results, mode, topN = 10) {
     const toResolve = results.slice(0, topN).filter(r => r.identifier);
     await Promise.allSettled(toResolve.map(async r => {
         try {
-            const res = await get(`https://archive.org/metadata/${r.identifier}`, 7000, { 'Accept': 'application/json' });
-            if (!res.ok) return;
-            const meta = await res.json();
+            const meta = await fetchJson(`https://archive.org/metadata/${r.identifier}`, { ms: 8000, budget: 20000 });
             const files = Array.isArray(meta.files) ? meta.files : [];
             const book = mode === 'audiobooks' && iaAudioBook(r.identifier, files);
             if (book) {
@@ -870,7 +886,7 @@ async function resolveArchiveLinks(results, mode, topN = 10) {
                 const size = parseInt(best.size);
                 if (size > 0) r.filesize = size;
             }
-        } catch(e) { /* leave downloadUrl pointing at the /details/ page */ }
+        } catch(e) { r._linkError = 'Internet Archive: ' + e.message; } // downloadUrl still points at the /details/ page
     }));
     return results;
 }
@@ -882,9 +898,8 @@ async function searchGutenberg(query, mode) {
     try {
         // gutenberg.org's own OPDS search feed (Gutendex, the JSON mirror used before, went unreliable). Each
         // entry gives the book number, title and author; file and cover addresses follow from the number.
-        const res = await get(`https://www.gutenberg.org/ebooks/search.opds/?query=${encodeURIComponent(query)}`, 8000, { 'Accept': 'application/atom+xml' });
-        if (!res.ok) return [];
-        const xml = await res.text();
+        const { text: xml } = await fetchText(`https://www.gutenberg.org/ebooks/search.opds/?query=${encodeURIComponent(query)}`, { ms: 8000, budget: 24000,
+            headers: { 'Accept': 'application/atom+xml' }, check: t => t.includes('<feed') || 'sent a page instead of its search feed' });
         const out = [];
         for (const e of xml.split('<entry>').slice(1)) {
             const id = (e.match(/<id>[^<]*\/ebooks\/(\d+)\.opds<\/id>/) || [])[1];
@@ -907,7 +922,7 @@ async function searchGutenberg(query, mode) {
             if (out.length >= 10) break;
         }
         return out;
-    } catch(e) { return []; }
+    } catch(e) { throw e instanceof SourceError ? e : new SourceError('Project Gutenberg: ' + e.message); }
 }
 
 // ── OpenStax ──────────────────────────────────────────────────────────────────
@@ -917,9 +932,7 @@ async function searchGutenberg(query, mode) {
 async function searchOpenStax(query, mode) {
     if (mode === 'audiobooks') return [];
     try {
-        const listRes = await get('https://openstax.org/apps/cms/api/v2/pages/?type=books.Book&limit=250', 6000, { 'Accept': 'application/json' });
-        if (!listRes.ok) return [];
-        const listData = await listRes.json();
+        const listData = await fetchJson('https://openstax.org/apps/cms/api/v2/pages/?type=books.Book&limit=250', { ms: 8000, budget: 16000 });
         const books = Array.isArray(listData.items) ? listData.items : [];
         const qn = query.toLowerCase().trim();
         const matches = books.filter(b => (b.title || '').toLowerCase().includes(qn)).slice(0, 5);
@@ -929,8 +942,7 @@ async function searchOpenStax(query, mode) {
             try {
                 const detailUrl = b.meta && b.meta.detail_url;
                 if (!detailUrl) return null;
-                const res = await get(detailUrl, 6000, { 'Accept': 'application/json' });
-                return res.ok ? await res.json() : null;
+                return await fetchJson(detailUrl, { ms: 6000, budget: 10000, tries: 2 });
             } catch(e) { return null; }
         }));
 
@@ -953,7 +965,7 @@ async function searchOpenStax(query, mode) {
             });
         }
         return out;
-    } catch(e) { return []; }
+    } catch(e) { throw e instanceof SourceError ? e : new SourceError('OpenStax: ' + e.message); }
 }
 
 // ── LibreTexts (via the LibreCommons catalog) ─────────────────────────────────
@@ -964,9 +976,7 @@ async function searchLibreTexts(query, mode) {
     if (mode === 'audiobooks') return [];
     try {
         const url = `https://commons.libretexts.org/api/v1/search/books-v2?searchQuery=${encodeURIComponent(query)}&limit=10&page=1`;
-        const res = await get(url, 7000, { 'Accept': 'application/json' });
-        if (!res.ok) return [];
-        const data = await res.json();
+        const data = await fetchJson(url, { ms: 8000, budget: 24000 });
         const books = Array.isArray(data.results) ? data.results : [];
         const out = [];
         for (const b of books) {
@@ -988,7 +998,7 @@ async function searchLibreTexts(query, mode) {
             });
         }
         return out;
-    } catch(e) { return []; }
+    } catch(e) { throw e instanceof SourceError ? e : new SourceError('LibreTexts: ' + e.message); }
 }
 
 // ── Memory of the World ────────────────────────────────────────────────────
@@ -1007,9 +1017,7 @@ async function searchMemoryOfTheWorld(query, mode) {
     if (mode === 'audiobooks') return [];
     try {
         const url = `https://library.memoryoftheworld.org/search?q=${encodeURIComponent(query)}`;
-        const res = await get(url, 7000, { 'Accept': 'application/json' });
-        if (!res.ok) return [];
-        const data = await res.json();
+        const data = await fetchJson(url, { ms: 8000, budget: 24000 });
         const books = Array.isArray(data._items) ? data._items : [];
         const out = [];
         for (const b of books.slice(0, 10)) {
@@ -1038,7 +1046,7 @@ async function searchMemoryOfTheWorld(query, mode) {
             });
         }
         return out;
-    } catch(e) { return []; }
+    } catch(e) { throw e instanceof SourceError ? e : new SourceError('Memory of the World: ' + e.message); }
 }
 
 // ── LibriVox ────────────────────────────────────────────────────────────────
@@ -1056,10 +1064,9 @@ async function searchLibriVox(query, mode) {
             extended: '1',
             limit: '10',
         });
-        const res = await get(url, 7000, { 'Accept': 'application/json' });
-        if (!res.ok) return [];
-        const data = await res.json();
-        const books = Array.isArray(data.books) ? data.books : [];
+        // LibriVox answers 404 with {"error": "Audiobooks could not be found"} when nothing matches.
+        const data = await fetchJson(url, { ms: 8000, budget: 24000, accept: res => res.ok || res.status === 404 });
+        const books = Array.isArray(data && data.books) ? data.books : [];
         const out = [];
         for (const b of books) {
             if (!b.url_zip_file) continue; // not yet packaged for download
@@ -1085,7 +1092,7 @@ async function searchLibriVox(query, mode) {
             });
         }
         return out;
-    } catch(e) { return []; }
+    } catch(e) { throw e instanceof SourceError ? e : new SourceError('LibriVox: ' + e.message); }
 }
 
 // ── AudiobookBay (magnet links) ──────────────────────────────────────────────
@@ -1094,36 +1101,31 @@ async function searchLibriVox(query, mode) {
 // audiobookbay.nl does not answer, only .lu does. Add new mirrors to ABB_MIRRORS.
 const ABB_MIRRORS = ['https://audiobookbay.lu'];
 
+// AudiobookBay answers a request it takes for a bot with its homepage: same address, its "latest uploads" list
+// instead of the search results or the post. That is a failure to report (and try again), not "nothing found".
+const ABB_BOT = 'sent its homepage instead (it does that when it takes this server for a bot)';
+const abbHomepage = res => { try { const u = new URL(res.url); return u.pathname === '/' && !u.searchParams.get('s'); } catch (e) { return false; } };
+export function abbSearchPage(html, res) {
+    // The archiveTitle heading only appears on a search answer; the homepage's list uses the same post markup.
+    if (html.includes('archiveTitle')) return true;
+    if (/nothing found|no results|not found/i.test(html) && !html.includes('<div class="post">')) return true;
+    return abbHomepage(res) || html.includes('<div class="post">') ? ABB_BOT : 'sent a page that is not a search answer';
+}
+
 async function searchAudiobookBay(query) {
     // A query with uppercase letters is redirected to the homepage (the site treats it as a bot).
     // Search is case-insensitive, so lowercase it.
     const lowerQuery = query.toLowerCase();
-    let answered = false;
+    const why = [];
     for (const mirror of ABB_MIRRORS) {
+        // cat=undefined,undefined matches what the site's own search box sends
+        const url = `${mirror}/?s=${encodeURIComponent(lowerQuery)}&cat=undefined%2Cundefined`;
         try {
-            // cat=undefined,undefined matches what the site's own search box sends
-            const url = `${mirror}/?s=${encodeURIComponent(lowerQuery)}&cat=undefined%2Cundefined`;
-            const res = await get(url, 8000);
-            answered = true;
-            if (!res.ok) continue;
-            const html = await res.text();
-            // The homepage's "latest uploads" list uses the same class="post" markup as search results, so
-            // that cannot tell a real result from a redirect. The archiveTitle heading only appears on
-            // real results, so require that.
-            if (!html.includes('archiveTitle')) {
-                console.warn('[AudiobookBay] response had no archiveTitle heading, likely blocked or redirected');
-                continue;
-            }
-            const results = parseAbbSearchHtml(html, mirror);
-            if (results.length > 0) return results;
-        } catch(e) {
-            console.warn('[AudiobookBay] mirror request failed:', e && e.message ? e.message : e);
-        }
+            const { text } = await fetchText(url, { ms: 9000, budget: 26000, check: abbSearchPage });
+            return parseAbbSearchHtml(text, mirror);
+        } catch (e) { why.push(e.message); }
     }
-    // No mirror answered at all (refused or timed out): an error, not an empty answer, so the title retry
-    // does not wait on it a second time and Settings shows it failing.
-    if (!answered) throw new Error('AudiobookBay did not answer');
-    return [];
+    throw new SourceError(why.join('; ') || 'AudiobookBay did not answer');
 }
 
 function parseAbbSearchHtml(html, mirror) {
@@ -1167,94 +1169,87 @@ function parseAbbSearchHtml(html, mirror) {
     return results.slice(0, 15);
 }
 
-// Opens each result's detail page to get the Info Hash and trackers, then builds the magnet link.
-// Done in small batches: many requests at once look like abuse to the site and all time out.
-const ABB_RESOLVE_BATCH_SIZE = 4;
+// A post page: the Info Hash and trackers (from which the magnet is built), format, size, author, narrator,
+// bitrate and abridged. Table cells may carry attributes and the labels their colon or not, so the patterns allow
+// both. Exported for the tests.
+export function parseAbbPost(html, title = '') {
+    const cell = label => (html.match(new RegExp(label + ':?\\s*</t[dh]>\\s*<td[^>]*>([\\s\\S]*?)</td>', 'i')) || [])[1];
+    const hash = ((cell('Info Hash') || '').match(/\b([a-fA-F0-9]{40})\b/) || html.match(/Info\s*Hash[^a-fA-F0-9]{0,200}?\b([a-fA-F0-9]{40})\b/i) || [])[1] || '';
+    if (!hash) return null;
+    const trackers = [];
+    const announce = cell('Announce URL');
+    if (announce) trackers.push(strip(announce));
+    const trackerRe = /Tracker:?\s*<\/t[dh]>\s*<td[^>]*>([\s\S]*?)<\/td>/gi;
+    let tm;
+    while ((tm = trackerRe.exec(html)) !== null) trackers.push(strip(tm[1]));
+    const uniqTrackers = [...new Set(trackers.filter(t => /^(udp|https?|wss?):\/\//i.test(t)))];
+    let magnet = `magnet:?xt=urn:btih:${hash.toLowerCase()}&dn=${encodeURIComponent(title)}`;
+    uniqTrackers.forEach(t => { magnet += `&tr=${encodeURIComponent(t)}`; });
 
+    const fmtMatch = html.match(/class=['"]format['"][^>]*>([^<]+)</i);
+    let filesize = 0;
+    const sizeMatch = html.match(/(?:Combined File Size|File Size):?\s*<\/t[dh]>\s*<td[^>]*>[\s\S]*?<span[^>]*>([\d.]+)<\/span>\s*(\w+)/i)
+        || html.match(/(?:Combined File Size|File Size):?\s*<\/t[dh]>\s*<td[^>]*>\s*([\d.]+)\s*(\w+)/i);
+    if (sizeMatch) filesize = parseFilesizeBytes(sizeMatch[1], sizeMatch[2]);
+    // "Written by", author span
+    const authorMatch = html.match(/<span class=['"]author['"][^>]*>([^<]+)<\/span>/i);
+    // "Read by", one or more narrator spans
+    const narrators = [];
+    const narratorRe = /<span class=['"]narrator['"][^>]*>([^<]+)<\/span>/gi;
+    let nm;
+    while ((nm = narratorRe.exec(html)) !== null) { const n = strip(nm[1]); if (n && !narrators.includes(n)) narrators.push(n); }
+    // Bitrate appears in two different template variants across postings:
+    // a classed span (e.g. "Mixed") or plain text "Bit Rate: 125 kbps".
+    let bitrate = '';
+    const bitrateSpanMatch = html.match(/<span class=['"]bitrate['"][^>]*>([^<]+)<\/span>/i);
+    if (bitrateSpanMatch) bitrate = strip(bitrateSpanMatch[1]);
+    else { const m = html.match(/Bit Rate:\s*([^<\n]+?)(?:<br|\s*<\/p>)/i); if (m) bitrate = strip(m[1]); }
+    const abridgedMatch = html.match(/<span class=['"]is_abridged['"][^>]*>([^<]+)<\/span>/i);
+    const abridged = abridgedMatch ? strip(abridgedMatch[1]) : '';
+    return {
+        magnet, infoHash: hash.toLowerCase(),
+        format: fmtMatch ? fmtMatch[1].trim().toLowerCase() : '',
+        filesize, author: authorMatch ? strip(authorMatch[1]) : '', narrator: narrators.join(', '), bitrate,
+        // "Unabridged" / "Abridged" on the page; null when it does not say.
+        abridged: /unabridged/i.test(abridged) ? false : /abridged/i.test(abridged) ? true : null,
+    };
+}
+
+// Reads one post, trying again when the site is slow or sends its homepage. Throws SourceError with the reason.
+async function readAbbPost(r) {
+    const url = r.detailUrl || r.downloadUrl;
+    if (!isHttpUrl(url)) throw new SourceError('this result has no post address');
+    const { text } = await fetchText(url, { ms: 9000, budget: 28000,
+        check: (t, res) => /Info\s*Hash/i.test(t) ? true : abbHomepage(res) || t.split('<div class="post">').length > 3 ? ABB_BOT : 'sent a page without the torrent details' });
+    const info = parseAbbPost(text, r.title);
+    if (!info) throw new SourceError('the post has no readable Info Hash');
+    return info;
+}
+
+// The fields a post adds to a result. Size, format and author only replace what the search page did not say.
+function applyAbbPost(r, info) {
+    r.magnet = info.magnet; r.infoHash = info.infoHash;
+    if (info.format) r.format = info.format;
+    if (info.filesize) r.filesize = info.filesize;
+    if (info.author && !r.author) r.author = info.author;
+    if (info.narrator) r.narrator = info.narrator;
+    if (info.bitrate) r.bitrate = info.bitrate;
+    if (info.abridged !== null) r.abridged = info.abridged;
+    delete r._linkError;
+}
+
+// Plain (JSON API) searches read the first posts right away, a few at a time: many requests at once look like
+// abuse to the site.
+const ABB_RESOLVE_BATCH_SIZE = 2;
 async function resolveAbbMagnets(results, topN = 8) {
     const toResolve = results.slice(0, topN);
-
     for (let i = 0; i < toResolve.length; i += ABB_RESOLVE_BATCH_SIZE) {
-        const batch = toResolve.slice(i, i + ABB_RESOLVE_BATCH_SIZE);
-        await Promise.allSettled(batch.map(async r => {
-            try {
-                const res = await get(r.detailUrl, 7000);
-                if (!res.ok) {
-                    console.warn(`[AudiobookBay] detail page returned HTTP ${res.status}`);
-                    return;
-                }
-                const html = await res.text();
-
-                const hashMatch = html.match(/Info Hash:<\/td>\s*<td>([a-fA-F0-9]{40})<\/td>/i);
-                if (!hashMatch) {
-                    console.warn('[AudiobookBay] no Info Hash found on a detail page');
-                    return;
-                }
-                const hash = hashMatch[1];
-
-                const trackers = [];
-                const announceMatch = html.match(/Announce URL:<\/td>\s*<td[^>]*>([^<]+)<\/td>/i);
-                if (announceMatch) trackers.push(announceMatch[1].trim());
-                const trackerRe = /Tracker:<\/td>\s*<td>([^<]+)<\/td>/gi;
-                let tm;
-                while ((tm = trackerRe.exec(html)) !== null) trackers.push(tm[1].trim());
-                const uniqTrackers = [...new Set(trackers)];
-
-                let magnet = `magnet:?xt=urn:btih:${hash}&dn=${encodeURIComponent(r.title)}`;
-                uniqTrackers.forEach(t => { magnet += `&tr=${encodeURIComponent(t)}`; });
-
-                const fmtMatch = html.match(/class=['"]format['"][^>]*>([^<]+)</i);
-                const format = fmtMatch ? fmtMatch[1].trim().toLowerCase() : '';
-
-                let filesize = 0;
-                const sizeMatch = html.match(/(?:Combined File Size|File Size):<\/td>\s*<td>[\s\S]*?<span[^>]*>([\d.]+)<\/span>\s*(\w+)/i);
-                if (sizeMatch) filesize = parseFilesizeBytes(sizeMatch[1], sizeMatch[2]);
-
-                // "Written by", author span
-                const authorMatch = html.match(/<span class=['"]author['"][^>]*>([^<]+)<\/span>/i);
-                const author = authorMatch ? strip(authorMatch[1]) : '';
-
-                // "Read by", one or more narrator spans
-                const narrators = [];
-                const narratorRe = /<span class=['"]narrator['"][^>]*>([^<]+)<\/span>/gi;
-                let nm;
-                while ((nm = narratorRe.exec(html)) !== null) {
-                    const n = strip(nm[1]);
-                    if (n && !narrators.includes(n)) narrators.push(n);
-                }
-                const narrator = narrators.join(', ');
-
-                // Bitrate appears in two different template variants across postings:
-                // a classed span (e.g. "Mixed") or plain text "Bit Rate: 125 kbps".
-                let bitrate = '';
-                const bitrateSpanMatch = html.match(/<span class=['"]bitrate['"][^>]*>([^<]+)<\/span>/i);
-                if (bitrateSpanMatch) {
-                    bitrate = strip(bitrateSpanMatch[1]);
-                } else {
-                    const bitrateTextMatch = html.match(/Bit Rate:\s*([^<\n]+?)(?:<br|\s*<\/p>)/i);
-                    if (bitrateTextMatch) bitrate = strip(bitrateTextMatch[1]);
-                }
-
-                const abridgedMatch = html.match(/<span class=['"]is_abridged['"][^>]*>([^<]+)<\/span>/i);
-                const abridged = abridgedMatch ? strip(abridgedMatch[1]) : '';
-
-                r.magnet   = magnet;
-                r.infoHash = hash;
-                r.format   = format;
-                r.filesize = filesize;
-                r.author   = author;
-                r.narrator = narrator;
-                r.bitrate  = bitrate;
-                // "Unabridged" / "Abridged" on the page; null when it does not say.
-                r.abridged = /unabridged/i.test(abridged) ? false : /abridged/i.test(abridged) ? true : null;
-            } catch(e) {
-                console.warn('[AudiobookBay] detail request failed:', e && e.message ? e.message : e);
-            }
+        await Promise.allSettled(toResolve.slice(i, i + ABB_RESOLVE_BATCH_SIZE).map(async r => {
+            try { applyAbbPost(r, await readAbbPost(r)); }
+            catch (e) { r._linkError = 'AudiobookBay: ' + e.message; console.warn(`[AudiobookBay] post not read: ${e.message}`); }
         }));
     }
-
-    const resolved = results.filter(r => r.magnet);
-    return resolved;
+    return results.filter(r => r.magnet);
 }
 
 function mapAbbResults(results) {
@@ -1275,6 +1270,7 @@ function mapAbbResults(results) {
         bitrate:     r.bitrate || '',
         abridged:    typeof r.abridged === 'boolean' ? r.abridged : null,
         categories:  r.categories || [],
+        ...(r._linkError ? { _linkError: r._linkError } : {}),
     }));
 }
 
@@ -1285,9 +1281,7 @@ function mapAbbResults(results) {
 
 async function searchAudiobooksBee(query) {
     const url = `https://audiobooksbee.com/?s=${encodeURIComponent(query)}`;
-    const res = await get(url, 8000);
-    if (!res.ok) return [];
-    const html = await res.text();
+    const { text: html } = await fetchText(url, { ms: 9000, budget: 26000 });
     return parseAudiobooksBeeSearchHtml(html);
 }
 
@@ -1328,9 +1322,7 @@ async function resolveAudiobooksBeeLinks(results, topN = 5) {
         const batch = toResolve.slice(i, i + ABB_BEE_RESOLVE_BATCH_SIZE);
         await Promise.allSettled(batch.map(async r => {
             try {
-                const res = await get(r.detailUrl, 7000);
-                if (!res.ok) return;
-                const html = await res.text();
+                const { text: html } = await fetchText(r.detailUrl, { ms: 8000, budget: 18000, tries: 2 });
 
                 // rg.to is Rapidgator's short domain: one link per post, after a "Download" label.
                 // Rapidgator's free download has its own wait timer, so this is a link to a file page,
@@ -1342,7 +1334,8 @@ async function resolveAudiobooksBeeLinks(results, topN = 5) {
                 const fmtMatch = r.downloadUrl.match(/\.(m4b|mp3|zip|flac)\.html/i);
                 if (fmtMatch) r.format = fmtMatch[1].toLowerCase();
             } catch(e) {
-                console.warn('[AudiobooksBee] detail request failed:', e && e.message ? e.message : e);
+                r._linkError = 'AudiobooksBee: ' + e.message;
+                console.warn('[AudiobooksBee] post not read:', e.message);
             }
         }));
     }
@@ -1625,7 +1618,6 @@ export function parseMobilismResults(html) {
 
 async function searchMobilism(query, mode) {
     if (!mobilismConfigured()) return [];
-    const unavailable = () => Object.assign([], { unavailable: true });
     const forums = MOBILISM_FORUMS[mode];
     if (!forums) return [];
     const run = async s => {
@@ -1636,17 +1628,17 @@ async function searchMobilism(query, mode) {
     };
     try {
         let s = mobilismSession && Date.now() - mobilismSession.at < MOBILISM_SESSION_MS ? mobilismSession : await mobilismLogin();
-        if (!s) return unavailable();
+        if (!s) throw new SourceError('Mobilism login failed: ' + (mobilismError || 'no reason given'));
         let html = await run(s);
         if (/not permitted to use the search system/i.test(html)) { // session expired
             mobilismSession = null;
             s = await mobilismLogin();
-            if (!s) return unavailable();
+            if (!s) throw new SourceError('Mobilism login failed: ' + (mobilismError || 'no reason given'));
             html = await run(s);
         }
-        if (/cannot make another search so soon/i.test(html)) return unavailable(); // phpBB flood control
+        if (/cannot make another search so soon/i.test(html)) throw new SourceError('Mobilism: searched too soon after the last search (its flood limit)');
         return parseMobilismResults(html).slice(0, 25);
-    } catch (e) { return unavailable(); }
+    } catch (e) { throw e instanceof SourceError ? e : new SourceError('Mobilism could not be reached: ' + e.message); }
 }
 
 // ── Drop-in scrapers ─────────────────────────────────────────────────────────
@@ -1656,12 +1648,13 @@ async function searchMobilism(query, mode) {
 const str = (v, max) => (v == null ? '' : Array.isArray(v) ? v.filter(Boolean).join(', ') : String(v)).trim().slice(0, max);
 export function scraperCtx(s, mode) {
     const ms = o => Math.min(s.timeout || 20e3, (o && o.ms) || 10e3);
-    const fail = (url, r) => new Error(`${new URL(url).host} answered ${r.status}`);
+    // json() and text() try again like the built-in sources (fetchText); get() is one plain request.
+    const opts = o => ({ ms: ms(o), budget: Math.max(ms(o), Math.min(s.timeout || 20e3, 26e3)), tries: o.tries || 3, headers: o.headers || {}, init: o.init || {} });
     return {
         mode,
         get: (url, o = {}) => get(url, ms(o), o.headers || {}, o.init || {}),
-        async json(url, o = {}) { const r = await get(url, ms(o), { Accept: 'application/json', ...(o.headers || {}) }, o.init || {}); if (!r.ok) throw fail(url, r); return r.json(); },
-        async text(url, o = {}) { const r = await get(url, ms(o), o.headers || {}, o.init || {}); if (!r.ok) throw fail(url, r); return r.text(); },
+        json: (url, o = {}) => fetchJson(url, opts(o)),
+        async text(url, o = {}) { return (await fetchText(url, { ...opts(o), ...(o.check ? { check: o.check } : {}) })).text; },
         strip, lengthText, parseSize: parseFilesizeBytes,
         log: (...a) => console.log(`[${s.id}]`, ...a),
     };
@@ -1676,7 +1669,7 @@ export function normalizeScraped(s, list) {
         return Object.assign(out, {
             title: str(r.title, 300), author: str(r.author, 300), year: str(r.year, 10), language: str(r.language, 40), length: str(r.length, 30),
             format: str(r.format, 10).toLowerCase().replace(/^\./, ''), filesize: Math.max(0, Number(r.filesize) || 0),
-            source: s.name, _scraper: s.id,
+            source: s.name, _scraper: s.id, aside: s.aside ? 'source' : '',
         });
     });
 }
@@ -1684,16 +1677,17 @@ export function normalizeScraped(s, list) {
 function runScraper(s, q, mode, extra) {
     const ctx = Object.assign(scraperCtx(s, mode), extra || {});
     if (extra && extra.partial) ctx.partial = list => extra.partial(normalizeScraped(s, list));
-    return Promise.resolve().then(() => s.search(q, ctx)).then(list => normalizeScraped(s, list), e => {
-        console.warn(`[${s.id}] search failed: ${(e && e.message) || e}`);
-        throw e;
-    });
+    // A failure is logged once, with its reason, where every source's is (runFullSearch's report).
+    return Promise.resolve().then(() => s.search(q, ctx)).then(list => normalizeScraped(s, list));
 }
 async function resolveScraped(r, mode) {
     const s = getScraper(r._scraper);
     if (!s || !s.resolve) return;
-    try { await withDeadline(Promise.resolve().then(() => s.resolve(r, scraperCtx(s, mode))), RESOLVE_DEADLINE_MS, null); }
-    catch (e) { console.warn(`[${s.id}] resolve failed: ${(e && e.message) || e}`); }
+    try {
+        const done = await withDeadline(Promise.resolve().then(() => s.resolve(r, scraperCtx(s, mode))).then(() => true), RESOLVE_DEADLINE_MS, false);
+        if (!done) throw new Error(`no answer in ${RESOLVE_DEADLINE_MS / 1000} s`);
+        delete r._linkError;
+    } catch (e) { r._linkError = `${s.name}: ${(e && e.message) || e}`; console.warn(`[${s.id}] resolve failed: ${(e && e.message) || e}`); }
     cleanLinks(r);
     r.filesize = Math.max(0, Number(r.filesize) || 0);
     r.format = str(r.format, 10).toLowerCase().replace(/^\./, '');
@@ -1719,7 +1713,7 @@ export const setGeneralSearch = on => { generalSearch = !!on; };
 // Tabs you assigned to a plugin by hand (Libraries): { id: [modes] }. They replace its categories and the switch above.
 let pluginTabs = {};
 export const setPluginTabs = map => { pluginTabs = map && typeof map === 'object' ? map : {}; };
-const scrapersIn = mode => [...scrapersFor(mode, { general: generalSearch }).filter(s => !(s.qbt && pluginTabs[s.id])),
+const scrapersIn = (mode, general = generalSearch) => [...scrapersFor(mode, { general }).filter(s => !(s.qbt && pluginTabs[s.id])),
     ...Object.keys(pluginTabs).map(getScraper).filter(s => s && s.qbt && pluginTabs[s.id].includes(mode))];
 // While the VPN tunnel is down (and Settings say to stop), searches answer with this message instead.
 let searchBlocked = () => '';
@@ -1741,9 +1735,6 @@ export const registerResult = (r, mode) => {
     resultStore.set(r.id, r);
     if (resultStore.size > RESULT_STORE_MAX) resultStore.delete(resultStore.keys().next().value);
 };
-// A cached search answer outlives results the store has let go of, so every answer puts its results back. The
-// store's own copy wins where it still has one: it may hold a link /resolve found after the search.
-const keepResults = (results, mode) => { for (const r of results || []) registerResult(resultStore.get(r.id) || r, mode); };
 
 // Direct downloads first, then magnets, then the rest; score decides within each tier.
 const linkTier = r => (r.directUrl ? 2 : r.magnet ? 1 : 0);
@@ -1783,9 +1774,10 @@ export function parseOpts(url) {
     const y = (url.searchParams.get('year') || '').match(/^\s*(\d{4})(?:\s*-\s*(\d{4}))?\s*$/);
     const lang = (url.searchParams.get('lang') || '').trim().toLowerCase().replace(/[^a-z]/g, '').slice(0, 20);
     const title = (url.searchParams.get('q') && url.searchParams.get('title') || '').trim().slice(0, 300);
-    return { formats: list('formats'), sources: list('sources'), yearFrom: y ? +y[1] : 0, yearTo: y ? +(y[2] || y[1]) : 0, lang, title };
+    // general: the search page's "All-category plugins" switch (1 or 0); null when not sent (the server's default).
+    const general = url.searchParams.has('general') ? url.searchParams.get('general') === '1' : null;
+    return { formats: list('formats'), sources: list('sources'), yearFrom: y ? +y[1] : 0, yearTo: y ? +(y[2] || y[1]) : 0, lang, title, general };
 }
-const optsKey = o => (o && (o.formats.length || o.sources.length || o.yearFrom || o.lang || o.title)) ? JSON.stringify(o) : '';
 
 function mergeAndRank(all, query, mode, opts) {
     if (opts) all = all.filter(r => keepResult(r, opts));
@@ -1803,17 +1795,21 @@ function mergeAndRank(all, query, mode, opts) {
         // And a title that is exactly the search (ignoring a series prefix or subtitle) beats both.
         if (r._band === 4 && fold(String(r.title).replace(/^.*·\s*/, '').replace(/\s*[:(\[].*$/, '')) === p) r._band = 5;
     });
-    // Unrelated results go, unless nothing matches at all (then the closest are still better than nothing).
-    let pool = all.filter(r => r._band > 0);
-    if (!pool.length) pool = all;
-    pool.sort((a, b) => b._band - a._band || rankTier(b, mode) - rankTier(a, mode) || b._score - a._score);
+    // "Other results" (a drop-down on the page, below the real ones): results that share no word with the search,
+    // and sources that always go there (aside: 'source', e.g. Internet Archive). They never count as a best match.
+    all.forEach(r => { r.aside = r.aside === 'source' ? 'source' : r._band === 0 ? 'unrelated' : ''; });
+    const order = list => interleaveGroups(list.sort((a, b) => b._band - a._band || rankTier(b, mode) - rankTier(a, mode) || b._score - a._score),
+        r => r._band + '|' + rankTier(r, mode));
+    const pool = [...order(all.filter(r => !r.aside)), ...order(all.filter(r => r.aside))];
     const seen = new Set();
-    const out = interleaveGroups(pool, r => r._band + '|' + rankTier(r, mode)).filter(r => {
+    const out = pool.filter(r => {
         // Source and format are part of the key so other sources and formats of the same book stay visible.
         // Torrents from qBittorrent plugins differ by release (1080p, DVDRip...): their own name is part of the key.
+        // The same torrent from two plugins (same info hash) shows once.
         const key = ((r.title||'') + '|' + (r.author||'') + '|' + (r.source||'') + '|' + (r.format||'') + (r.release ? '|' + r.release : '')).toLowerCase().replace(/\s+/g,' ').trim();
-        if (seen.has(key)) return false;
-        seen.add(key);
+        const hash = r.infoHash ? 'btih:' + String(r.infoHash).toLowerCase() : '';
+        if (seen.has(key) || (hash && seen.has(hash))) return false;
+        seen.add(key); if (hash) seen.add(hash);
         return true;
     });
     out.forEach(r => { registerResult(r, mode); decorate(r); });
@@ -1842,24 +1838,29 @@ export async function resolveOne(id) {
             else switch (r.source) {
                 case 'Library Genesis': if (r.md5) await resolveLibgenLinks([r], 1); break;
                 case "Anna's Archive": // most Anna's files are also on LibGen, which has instant links
-                    if (r.md5) { const t = { md5: r.md5 }; await resolveLibgenLinks([t], 1); if (t.directUrl) { r.directUrl = t.directUrl; r.directFrom = 'LibGen'; } }
+                    if (r.md5) {
+                        const t = { md5: r.md5 }; await resolveLibgenLinks([t], 1);
+                        if (t.directUrl) { r.directUrl = t.directUrl; r.directFrom = 'LibGen'; delete r._linkError; }
+                        else r._linkError = t._linkError || "this file is not on LibGen (open it on Anna's Archive)";
+                    }
                     break;
                 case 'RoyalLib': await resolveRoyalLibLinks([r], 1); break;
                 case 'Internet Archive': await resolveArchiveLinks([r], mode, 1); break;
-                case 'AudiobookBay': {
-                    const raw = { ...r, detailUrl: r.detailUrl || r.downloadUrl };
-                    await resolveAbbMagnets([raw], 1);
-                    if (raw.magnet) { r.magnet = raw.magnet; r.infoHash = raw.infoHash; }
+                case 'AudiobookBay':
+                    try { applyAbbPost(r, await readAbbPost(r)); }
+                    catch (e) { r._linkError = 'AudiobookBay: ' + e.message; console.warn(`[AudiobookBay] post not read: ${e.message}`); }
                     break;
-                }
                 case 'AudiobooksBee': {
                     const raw = { ...r, detailUrl: r.detailUrl };
-                    if (raw.detailUrl) { await resolveAudiobooksBeeLinks([raw], 1); if (raw.downloadUrl) { r.downloadUrl = raw.downloadUrl; if (raw.format) r.format = raw.format; } }
+                    if (raw.detailUrl) {
+                        await resolveAudiobooksBeeLinks([raw], 1);
+                        if (raw.downloadUrl) { r.downloadUrl = raw.downloadUrl; if (raw.format) r.format = raw.format; }
+                        if (raw._linkError) r._linkError = raw._linkError; else delete r._linkError;
+                    }
                     break;
                 }
             }
-            resolving.delete(id);
-        })().catch(() => resolving.delete(id)));
+        })().catch(e => { r._linkError = (e && e.message) || 'the lookup failed'; }).finally(() => resolving.delete(id)));
     }
     await resolving.get(id);
     r._resolved = true;
@@ -1867,9 +1868,9 @@ export async function resolveOne(id) {
 }
 
 // resolveTopN limits how many results get a direct link in non-streaming searches (each costs a request).
-// The page gives up after 45s, so the deadlines below stay under that. Partial results beat none.
+// A source gets SEARCH_DEADLINE_MS in all (its own tries included); a file link lookup RESOLVE_DEADLINE_MS.
 const SEARCH_DEADLINE_MS = 30000;
-const RESOLVE_DEADLINE_MS = 12000;
+const RESOLVE_DEADLINE_MS = 30000;
 
 // onProgress is optional. The streaming route passes it and receives {sources:[names]} once, then
 // {done, count, status, results} each time a source finishes (results is the merged list so far).
@@ -1883,8 +1884,8 @@ async function runFullSearch(query, mode, resolveTopN, env, onProgress, opts) {
     // The libraries written into this file are for books; every other tab gets only drop-in scrapers and plugins.
     const ebooks = mode === 'ebooks', audio = mode === 'audiobooks', books = ebooks || audio;
     await refreshScrapers();
-    // LibGen has no audiobook section: in audiobook mode only actual audio files it happens to hold count.
-    add('libgen', books, q => searchLibgen(q, mode).then(rs => audio ? rs.filter(r => IA_AUDIO_EXTS.includes(String(r.format).toLowerCase())) : rs));
+    // LibGen has no audiobooks: asking it in that tab cost a request and found nothing, so it is only asked for eBooks.
+    add('libgen', ebooks, q => searchLibgen(q, mode));
     add('annas', ebooks, q => searchAnnas(q, mode));
     add('archive', books, q => searchArchive(q, mode));
     add('gutenberg', ebooks, q => searchGutenberg(q, mode));
@@ -1897,7 +1898,8 @@ async function runFullSearch(query, mode, resolveTopN, env, onProgress, opts) {
     add('audiobookbay', audio, q => searchAudiobookBay(q));
     add('librivox', audio, q => searchLibriVox(q, mode));
     add('audiobooksbee', audio, q => searchAudiobooksBee(q));
-    const scrapers = scrapersIn(mode);
+    // general: the page's "All-category plugins" switch for this search (else the server's default).
+    const scrapers = scrapersIn(mode, opts.general == null ? generalSearch : opts.general);
     const streaming = !!onProgress;
     // qBittorrent plugins are slow, like qBittorrent's own search. On the page they get LONG_MS and their rows show
     // as they come (partial events); everything else keeps the usual deadline.
@@ -1936,15 +1938,19 @@ async function runFullSearch(query, mode, resolveTopN, env, onProgress, opts) {
         const report = (v, count, status, error) => {
             if (reported) return;
             reported = true;
-            sourceHealth[j.name] = { status, at: Date.now(), ms: Date.now() - started, ...(error ? { error: String(error).slice(0, 300) } : {}) };
+            error = error ? String(error).slice(0, 300) : '';
+            sourceHealth[j.name] = { status, at: Date.now(), ms: Date.now() - started, ...(error ? { error } : {}) };
+            // Every failure goes to the log with its reason (never the search words: those are not written down).
+            if (status === 'error' || status === 'timeout') console.warn(`[search] ${labels[j.name] || j.name} (${mode}): ${status === 'timeout' ? 'ran out of time' : 'failed'}${error ? ': ' + error : ''}`);
             if (!streaming || finished) return;
             // A plugin stopped for time keeps the rows it showed.
             if (status !== 'timeout' || !got[j.name]) got[j.name] = norm(j.name, v);
-            onProgress({ done: j.name, count: (got[j.name] || []).length, status, results: snapshot() });
+            onProgress({ done: j.name, count: (got[j.name] || []).length, status, ...(error ? { error } : {}), results: snapshot() });
         };
-        j.run.then(v => report(v, v.length, v.unavailable ? 'unavailable' : 'ok'), e => report([], 0, e && e.timeout ? 'timeout' : 'error', e && e.message));
-        return withDeadline(j.run, isSlow ? LONG_MS + 5e3 : SEARCH_DEADLINE_MS, null).then(v => {
-            if (v === null) { report([], 0, 'timeout', 'no answer in time'); v = got[j.name] || []; }
+        j.run.then(v => report(v, v.length, v.unavailable ? 'unavailable' : 'ok'), e => report([], 0, e && e.timeout ? 'timeout' : 'error', (e && e.message) || 'failed'));
+        const limit = isSlow ? LONG_MS + 5e3 : SEARCH_DEADLINE_MS;
+        return withDeadline(j.run, limit, null).then(v => {
+            if (v === null) { report([], 0, 'timeout', `no answer in ${Math.round(limit / 1000)} s`); v = got[j.name] || []; }
             resolveSoon(j.name, v); return v;
         });
     });
@@ -1989,28 +1995,13 @@ async function runFullSearch(query, mode, resolveTopN, env, onProgress, opts) {
     return { results: snapshot(), meta: meta(), labels };
 }
 
-// ── Search cache ────────────────────────────────────────────────────────────
-// /search/all answers are kept in memory for 10 minutes (see the caches shim in src/server.js).
-const SEARCH_EDGE_TTL_S = 600;
-// LibGen is the main source and sometimes fails for a moment. If it returned nothing, cache for 1 minute only.
-// Movie searches never ask LibGen, so they keep the full time.
-const degradedTtl = (meta, mode) => (!['ebooks', 'audiobooks'].includes(mode) || (meta && meta.libgen > 0) ? SEARCH_EDGE_TTL_S : 60);
-const searchCacheKey = (mode, query, opts) =>
-    'https://edge-cache.internal/search/all?mode=' + encodeURIComponent(mode) + '&q=' + encodeURIComponent((query || '').trim().toLowerCase().slice(0, 200))
-    + (optsKey(opts) ? '&o=' + encodeURIComponent(optsKey(opts)) : '')
-    // Switching a source off must not be hidden by a remembered answer.
-    + (sourcesOff.size ? '&off=' + [...sourcesOff].sort().join(',') : '') + (generalSearch ? '&general=1' : '')
-    + (Object.keys(pluginTabs).length ? '&tabs=' + encodeURIComponent(JSON.stringify(Object.entries(pluginTabs).sort())) : '');
-
-// The whole answer (/search/all without stream, and /api/v1/search). The cache holds every result, shared
-// with the streamed search; links=direct and the libraries count are applied on the way out.
-async function plainSearch(url, mode, query, opts, env, ctx) {
-    const res = await withEdgeCache(searchCacheKey(mode, query, opts), ctx, SEARCH_EDGE_TTL_S, async () => {
-        const { results, meta, labels } = await runFullSearch(query, mode, undefined, env, undefined, opts);
-        return [ok({ source: 'all', results, meta, labels }), results.length > 0 && degradedTtl(meta, mode)];
-    });
-    const out = await res.json();
-    keepResults(out.results, mode);
+// ── Whole answers ───────────────────────────────────────────────────────────
+// Searches are never cached: every search asks every source again, so a failure never sticks.
+// The whole answer (/search/all without stream, and /api/v1/search); links=direct and the libraries count are
+// applied on the way out.
+async function plainSearch(url, mode, query, opts, env) {
+    const { results, meta, labels } = await runFullSearch(query, mode, undefined, env, undefined, opts);
+    const out = { source: 'all', results, meta, labels };
     // links=direct: only results with a file link (no source pages, no magnets).
     if (url.searchParams.get('links') === 'direct') out.results = out.results.filter(r => r.directUrl);
     const names = Object.keys(out.meta || {});
@@ -2032,7 +2023,9 @@ export default {
         if (path === '/resolve') {
             const r = await resolveOne(url.searchParams.get('id') || '');
             if (!r) return err('Unknown or expired result', 404);
-            return ok({ id: r.id, directUrl: r.directUrl || '', magnet: r.magnet || '', infoHash: r.infoHash || '', downloadUrl: r.downloadUrl, format: r.format || '', filesize: r.filesize || 0, directFrom: r.directFrom || '', linkType: r.linkType, fileAs: r.fileAs, onShelf: r.onShelf, length: r.length || '', bitrate: r.bitrate || '', tracks: r.tracks || 0, abridged: r.abridged ?? null, narrator: r.narrator || ''});
+            return ok({ id: r.id, directUrl: r.directUrl || '', magnet: r.magnet || '', infoHash: r.infoHash || '', downloadUrl: r.downloadUrl, format: r.format || '', filesize: r.filesize || 0, directFrom: r.directFrom || '', linkType: r.linkType, fileAs: r.fileAs, onShelf: r.onShelf, length: r.length || '', bitrate: r.bitrate || '', tracks: r.tracks || 0, abridged: r.abridged ?? null, narrator: r.narrator || '', author: r.author || '',
+                // Why no file link could be found (the site's answer), for the page to show.
+                error: r.directUrl || r.magnet ? '' : r._linkError || '' });
         }
         if (path === '/dl/zlib') return zlibDownload(url.searchParams.get('id') || '', url.searchParams.get('hash') || '');
 
@@ -2125,11 +2118,7 @@ export default {
             if (path === '/search/all') {
                 // stream=1 sends one JSON object per line: progress events, then a final {final: {...}} line
                 // with the full result. The page uses it to show results as each source finishes.
-                // A cached answer is sent as plain JSON instead.
                 if (url.searchParams.get('stream') === '1') {
-                    const key = searchCacheKey(mode, query, opts);
-                    const hit = await edgeGet(key);
-                    if (hit) { const out = await hit.json(); keepResults(out.results, mode); return ok(out); }
                     const ts = new TransformStream();
                     const writer = ts.writable.getWriter();
                     const enc = new TextEncoder();
@@ -2141,7 +2130,6 @@ export default {
                         try {
                             const { results, meta, labels } = await runFullSearch(query, mode, undefined, env, send, opts);
                             await send({ final: { source: 'all', results, meta, labels } });
-                            if (results.length > 0) edgePut(key, ctx, degradedTtl(meta, mode), ok({ source: 'all', results, meta, labels }));
                         } catch (e) {
                             await send({ error: String(e && e.message || e) });
                         } finally { clearInterval(alive); writer.close().catch(() => {}); }
@@ -2149,12 +2137,12 @@ export default {
                     return new Response(ts.readable, { headers: Object.assign({}, CORS, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' }) });
                 }
 
-                return plainSearch(url, mode, query, opts, env, ctx);
+                return plainSearch(url, mode, query, opts, env);
             }
 
             if (path === '/api/v1/search') {
                 if (!apiKeyOk(request, env)) return err('Missing or invalid X-API-Key', 401);
-                return plainSearch(url, mode, query, opts, env, ctx);
+                return plainSearch(url, mode, query, opts, env);
             }
 
             return err('Unknown endpoint', 404);

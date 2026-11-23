@@ -17,6 +17,9 @@ export const prefs = {
     set showPrivate(on) { ls.set('rbsd-private', on ? 'show' : 'hide'); applyPrivate(); },
     get view() { return ls.get('rbsd-view'); },
     set view(v) { ls.set('rbsd-view', v); },
+    // The search page's "General torrent search" switch; null until this browser has used it (the server's default).
+    get general() { const v = ls.get('rbsd-general'); return v === 'on' ? true : v === 'off' ? false : null; },
+    set general(on) { ls.set('rbsd-general', on ? 'on' : 'off'); },
 };
 // Folders, account names and server addresses are blurred until clicked, so a screen share or screenshot of an
 // instance open to the internet does not give them away. Settings > This browser > "Show folders and account names" shows them.

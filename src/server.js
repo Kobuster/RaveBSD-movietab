@@ -116,12 +116,17 @@ async function libraryStatus() {
     };
 }
 
+// The search page's "All-category plugins" switch: how many plugins it adds (qBittorrent plugins that only list "all"
+// and have no tabs picked by hand), and whether it starts on (the old Libraries setting, for searches that do not say).
+const generalInfo = () => ({ plugins: listScrapers().filter(s => s.qbt && s.general && !settings.sources.tabs[s.id]).length, on: !!settings.sources.general });
+
 // Everything the nav badges and banners need, in one small object.
 // Non-admins get what their page needs and nothing about the server's libraries, folders or network.
 async function status(me) {
+    await refreshScrapers();
     if (me && me.role !== 'admin') return {
         version: VERSION, mode: accessMode(), active: jobs.activeCount(me), attention: 0, needs: [], lowSpace: false,
-        vpn: { enabled: settings.vpn.enabled, blocking: vpnBlocks() }, passwordOn: auth.passwordOn(), mirrors: slumSummary(),
+        vpn: { enabled: settings.vpn.enabled, blocking: vpnBlocks() }, passwordOn: auth.passwordOn(), mirrors: slumSummary(), general: generalInfo(),
     };
     const libs = await libraryStatus();
     const needs = libs.list.filter(l => l.state === 'needsHuman' || l.state === 'error');
@@ -134,6 +139,7 @@ async function status(me) {
         vpn: { enabled: settings.vpn.enabled, ...vpn, blocking: vpnBlocks() },
         passwordOn: auth.passwordOn(),
         mirrors: slumSummary(),
+        general: generalInfo(),
     };
 }
 
@@ -387,7 +393,12 @@ async function api(req, res, url, me) {
 
     if (p === '/api/downloads' && m === 'POST') {
         const b = await json(req);
-        try { return send(res, 200, await jobs.startDownload(String(b.resultId || ''), b.clientId, me)); } catch (e) { return fail(res, e); }
+        try { return send(res, 200, await jobs.startDownload(String(b.resultId || ''), b.clientId, me)); }
+        catch (e) {
+            const r = getResult(String(b.resultId || ''));
+            console.warn(`[download] not started: "${(r && r.title) || 'unknown result'}" (${(r && r.source) || '?'}): ${e.message}`);
+            return fail(res, e);
+        }
     }
     if ((mm = p.match(/^\/api\/jobs\/([a-f0-9]+)$/)) && m === 'DELETE') { await jobs.cancel(mm[1], me); return send(res, 200, { ok: true }); }
     if ((mm = p.match(/^\/api\/jobs\/([a-f0-9]+)\/retry$/)) && m === 'POST') { try { return send(res, 200, jobs.retry(mm[1], me)); } catch (e) { return fail(res, e); } }
@@ -660,8 +671,8 @@ const server = http.createServer(async (req, res) => {
         if (!p.startsWith('/api/v1/') || !auth.apiKeyOk(req)) for (const k of Object.keys(hdrs)) if (k.startsWith('access-control-')) delete hdrs[k];
         res.writeHead(r.status, { ...hdrs, ...SECURITY });
         if (!r.body) { res.end(); return; }
-        // Streamed so the progress events of /search/all?stream=1 reach the page as they happen. Answers are cached
-        // for 10 minutes and for everyone, so "On the shelf" (a visitor's own), running downloads and file names
+        // Streamed so the progress events of /search/all?stream=1 reach the page as they happen. Answers are written
+        // once for everyone who asked, so "On the shelf" (a visitor's own), running downloads and file names
         // are put right on the way out. Files (/torrent) pass through untouched.
         if (!/json/.test(hdrs['content-type'] || '')) { for await (const chunk of r.body) res.write(chunk); res.end(); return; }
         const fix = line => {
@@ -689,33 +700,6 @@ const server = http.createServer(async (req, res) => {
         else res.end();
     }
 });
-
-// ── In-memory cache ──────────────────────────────────────────────────────────
-// sources.js caches searches through caches.default (the Web Cache API). Node has none, so this stand-in
-// keeps entries in memory until they expire. Searches are never written to disk.
-const cacheStore = new Map();
-const CACHE_MAX = 500, CACHE_BYTES_MAX = 60e6;
-let cacheBytes = 0;
-globalThis.caches = {
-    default: {
-        async match(req) {
-            const hit = cacheStore.get(req.url);
-            if (!hit || hit.exp < Date.now()) { if (hit) { cacheBytes -= hit.body.length; cacheStore.delete(req.url); } return undefined; }
-            return new Response(hit.body, { headers: hit.headers });
-        },
-        async put(req, res) {
-            const m = /max-age=(\d+)/.exec(res.headers.get('Cache-Control') || '');
-            const body = await res.text();
-            const old = cacheStore.get(req.url); if (old) { cacheBytes -= old.body.length; cacheStore.delete(req.url); }
-            cacheStore.set(req.url, { body, headers: [...res.headers], exp: Date.now() + (m ? +m[1] : 60) * 1000 });
-            cacheBytes += body.length;
-            while (cacheStore.size > CACHE_MAX || cacheBytes > CACHE_BYTES_MAX) {
-                const [k, v] = cacheStore.entries().next().value;
-                cacheStore.delete(k); cacheBytes -= v.body.length;
-            }
-        },
-    },
-};
 
 server.on('error', e => {
     if (e.code === 'EADDRINUSE') console.error(`Port ${PORT} is already in use. Start RaveBSD with a free port, for example: PORT=${PORT + 1} npm start (with Docker, set PORT in .env).`);

@@ -105,7 +105,7 @@ export function decorateResult(r) {
     r.linkType = r.magnet || r.source === 'AudiobookBay' || r.torrentToken ? 'magnet' : r.directUrl ? 'direct' : canResolve(r) && !r._resolved ? 'pending' : 'page';
     return Object.assign(r, liveMarks(null, r));
 }
-// What changes after a search is cached (server.js puts it right on every answer): whether the book is on the
+// What changes after a search has answered (server.js puts it right on every answer): whether the book is on the
 // shelf (for a visitor, their own), a download already running for it, and where today's template files it.
 export function liveMarks(me, r) {
     const kind = r.kind || kindOf(r._mode);
@@ -176,7 +176,7 @@ export async function startDownload(resultId, clientId, me) {
     } else if (r.directUrl) {
         job.how = 'direct'; job.link = r.directUrl;
         if (/\/get\.php\?md5=/.test(r.directUrl) && r.md5) job.md5 = String(r.md5).toLowerCase();
-    } else throw new Error('This one has no file link. Open the source page instead.');
+    } else throw new Error(r._linkError ? `Could not get the file link: ${r._linkError}` : 'This one has no file link. Open the source page instead.');
     // Z-Library files come through the owner's account and count against its daily limit.
     if (visitor && job.link.startsWith('/dl/zlib')) throw new Error('Z-Library downloads here are for the owner. Open the source page instead.');
     shelf.jobs.push(job);
@@ -194,6 +194,7 @@ export function retry(jobId, me) {
     const r = getResult(j.resultId);
     if (r && j.how === 'direct' && r.directUrl) j.link = r.directUrl;
     Object.assign(j, { state: 'queued', error: '', progress: 0, bytes: 0, createdAt: Date.now(), wait: '', spaceOk: false });
+    delete j.metaSince;
     save(); announceJobs();
     if (j.how === 'qbit') addToQbit(j); else pump();
     return pub(j);
@@ -220,6 +221,7 @@ async function drop(j) {
 
 function fail(j, msg) {
     if (!shelf.jobs.includes(j)) return; // already cancelled or forgotten: nobody to tell
+    console.warn(`[download] failed: "${j.title}" (${j.source || j.how}): ${msg}`);
     j.state = 'failed'; j.error = msg; delete j.ctrl;
     if (j.part) fs.rm(j.part, { force: true }, () => {});
     save(); announceJobs();
@@ -393,6 +395,16 @@ function watchTorrents() {
                 j.total = t.size || t.total_size || j.total; j.bytes = Math.round(j.total * j.progress); j.eta = t.eta;
                 const vid = j.owner && j.owner.type === 'visitor' && (j.owners || [])[0];
                 if (vid && j.total > quota() - visitorUsage(vid, j)) { await qbit.removeTorrent(j.hash, true).catch(() => {}); fail(j, `That would go over your space here (${mb(quota())} each)`); continue; }
+                // A magnet first needs its file list from peers. With nobody sharing it, that never comes: the job says
+                // it is looking for peers, and gives up after META_LIMIT_MS with that reason instead of sitting at 0 %.
+                if (FETCHING_META.test(t.state)) {
+                    if (!j.metaSince) { j.metaSince = Date.now(); j.wait = 'peers'; save(); }
+                    if (Date.now() - j.metaSince > META_LIMIT_MS) {
+                        await qbit.removeTorrent(j.hash, true).catch(() => {});
+                        fail(j, `Nobody is sharing this torrent right now: no peer sent its file list in ${Math.round(META_LIMIT_MS / 60e3)} minutes. Try again later, or pick another result.`);
+                        continue;
+                    }
+                } else if (j.metaSince) { delete j.metaSince; if (j.wait === 'peers') j.wait = ''; save(); }
                 if (qbit.isComplete(t)) { j.state = 'renaming'; announceJobs(); await finishTorrent(j, t); continue; }
                 seen.push([j, t]);
             } catch (e) { j.qbitError = 'Could not reach qBittorrent'; }
@@ -402,6 +414,10 @@ function watchTorrents() {
         announceJobsSoon();
     }, 3000);
 }
+
+// How long a magnet may look for peers that send its file list (metadata) before it is given up.
+export const META_LIMIT_MS = 30 * 60e3;
+const FETCHING_META = /^(metaDL|forcedMetaDL)$/;
 
 // ── The space gate ───────────────────────────────────────────────────────────
 // A torrent waits, stopped, until the disk has room for it: qBittorrent adds it stopped (a .torrent file) or stops it

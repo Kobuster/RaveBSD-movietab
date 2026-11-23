@@ -16,12 +16,13 @@ export default {
     about: 'Movies · ...',        // optional, admin panel
     colour: '#B7A4FF',            // optional, admin panel
     timeout: 20000,               // optional, ms per request
+    aside: false,                 // optional: true puts its results in "Other results" (a loose search)
     async search(query, ctx) { return [{ title, ... }]; },
     async resolve(result, ctx) { result.directUrl = '...'; },   // optional
 };
 ```
 
-`ctx`: `json(url, opts)`, `text(url, opts)`, `get(url, opts)` (all send RaveBSD's User-Agent and time out), `strip(html)`, `lengthText(seconds)`, `parseSize(number, unit)`, `log(...)`, `mode`.
+`ctx`: `json(url, opts)`, `text(url, opts)`, `get(url, opts)` (all send RaveBSD's User-Agent and time out), `strip(html)`, `lengthText(seconds)`, `parseSize(number, unit)`, `log(...)`, `mode`. `json()` and `text()` try again (up to 3 times) when the site is slow, drops the connection or answers 5xx/429; `text(url, { check })` also when `check(html)` returns a reason instead of `true` (a bot check, a homepage instead of results). They throw with the reason when every try fails. Throw too when your site fails in a way they cannot see: the page then shows your scraper as failed, with that reason, instead of "nothing found".
 
 ## What happens to results
 
@@ -31,7 +32,9 @@ export default {
 - downloads still go through `netguard.fetchPublic`, so a scraped link cannot reach the owner's network;
 - file names come from the naming template (`rename.js`), never from the site.
 
-`resolve()` runs when the page asks for a result's link (`/resolve`), and again right before a download if it has not run yet. It gets the same deadline as the built-in resolvers (12 s).
+`resolve()` runs when the page asks for a result's link (`/resolve`, for results on screen), and again right before a download if it has not found one yet. It gets the same deadline as the built-in resolvers (30 s). If it throws, the reason is shown on the result and with a refused download.
+
+Results that share no word with the search, and every result of a scraper with `aside: true`, go to "Other results", a drop-down under the main list (never a best match).
 
 ## The ones here
 

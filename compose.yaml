@@ -47,6 +47,10 @@ services:
       MOBILISM_USER: ${MOBILISM_USER:-}
       MOBILISM_PASS: ${MOBILISM_PASS:-}
     restart: unless-stopped
+    # A tiny init process (tini) as the container's first process: it clears away the leftover processes the background
+    # browser and the qBittorrent plugins leave behind. Without it Node is the first process, never clears them, and
+    # they pile up against pids_limit below until the container is restarted.
+    init: true
     # Docker's usual seccomp profile, plus the namespace calls Chromium's sandbox needs, so the background browser
     # keeps each page it opens shut away from the rest of the container. Without it the browser still works, unsandboxed.
     security_opt:

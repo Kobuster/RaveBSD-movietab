@@ -3,7 +3,7 @@
 // Each block tests one helper. When you add parsing or ranking code, add a block here.
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import worker, { parseFilesizeBytes, royallibUnitChar, get, withDeadline, withEdgeCache, rankMirrors, fetchFirstValid, scoreResult, tokenCoverage, currentUA, setUserAgentMode, BROWSER_UA, RAVE_UA, parseOpts, relevance, relevanceBand, interleaveGroups, isbnOf, libgenSearchParams, getResult } from '../src/sources.js';
+import worker, { parseFilesizeBytes, royallibUnitChar, get, withDeadline, rankMirrors, fetchFirstValid, scoreResult, tokenCoverage, currentUA, setUserAgentMode, BROWSER_UA, RAVE_UA, parseOpts, relevance, relevanceBand, interleaveGroups, isbnOf, libgenSearchParams, getResult } from '../src/sources.js';
 
 import fs from 'node:fs';
 import { LANGS, langOf } from '../src/sources.js';
@@ -67,30 +67,20 @@ console.log('sources.js module shape: ok');
 }
 
 
-// withEdgeCache: no Cache API (plain Node) falls through to produce()
-{
-    const r = await withEdgeCache('https://x/y', { waitUntil() {} }, 60, async () => [new Response('hi'), true]);
-    assert.equal(await r.text(), 'hi');
-    console.log('withEdgeCache fallthrough: ok');
-}
 
-// rankMirrors
+// rankMirrors: faster first; a host that just failed goes last but is never dropped
 {
     const st = ['https://a.li', 'https://b.li', 'https://c.li'];
     const health = new Map();
-    // no health data: list order kept
     assert.deepEqual(rankMirrors(st, health), st);
-    // observed latency wins, unknown-latency hosts go last
-    health.set('c.li', { fails: 0, coolUntil: 0, avgMs: 100 });
-    health.set('b.li', { fails: 0, coolUntil: 0, avgMs: 900 });
+    health.set('c.li', { avgMs: 100, failedAt: 0 });
+    health.set('b.li', { avgMs: 900, failedAt: 0 });
     assert.deepEqual(rankMirrors(st, health), ['https://c.li', 'https://b.li', 'https://a.li']);
-    // cooldown excludes, then readmits after it expires
-    health.set('c.li', { fails: 0, coolUntil: Date.now() + 60000, avgMs: 100 });
-    assert.ok(!rankMirrors(st, health).includes('https://c.li'));
-    assert.ok(rankMirrors(st, health, Date.now() + 120000).includes('https://c.li'));
-    // never empty
-    st.forEach(u => health.set(u.slice(8), { fails: 0, coolUntil: Date.now() + 60000, avgMs: 1 }));
-    assert.deepEqual(rankMirrors(st, health), st);
+    health.set('c.li', { avgMs: 100, failedAt: Date.now() });
+    assert.deepEqual(rankMirrors(st, health), ['https://b.li', 'https://a.li', 'https://c.li'], 'just failed: last, still there');
+    assert.deepEqual(rankMirrors(st, health, Date.now() + 6 * 60e3), ['https://c.li', 'https://b.li', 'https://a.li'], 'a while later: by speed again');
+    st.forEach(u => health.set(u.slice(8), { avgMs: 1, failedAt: Date.now() }));
+    assert.equal(rankMirrors(st, health).length, 3, 'all failing: all still asked');
     console.log('rankMirrors: ok');
 }
 
@@ -141,10 +131,12 @@ console.log('sources.js module shape: ok');
 // Advanced search options: year or range, formats and sources are lowercased lists, junk is ignored.
 {
     const o = parseOpts(new URL('http://x/?year=1990-2000&formats=EPUB, pdf&sources=libgen,,Annas'));
-    assert.deepEqual(o, { formats: ['epub', 'pdf'], sources: ['libgen', 'annas'], yearFrom: 1990, yearTo: 2000, lang: '', title: '' });
+    assert.deepEqual(o, { formats: ['epub', 'pdf'], sources: ['libgen', 'annas'], yearFrom: 1990, yearTo: 2000, lang: '', title: '', general: null });
     assert.equal(parseOpts(new URL('http://x/?year=2019')).yearTo, 2019);
     assert.equal(parseOpts(new URL('http://x/?year=abc')).yearFrom, 0);
-    assert.deepEqual(parseOpts(new URL('http://x/')), { formats: [], sources: [], yearFrom: 0, yearTo: 0, lang: '', title: '' });
+    assert.deepEqual(parseOpts(new URL('http://x/')), { formats: [], sources: [], yearFrom: 0, yearTo: 0, lang: '', title: '', general: null });
+    assert.equal(parseOpts(new URL('http://x/?general=1')).general, true, 'the search page\'s plugin switch, on');
+    assert.equal(parseOpts(new URL('http://x/?general=0')).general, false, 'and off');
     console.log('parseOpts: ok');
 }
 
@@ -209,21 +201,3 @@ console.log('All sources tests passed.');
     console.log('libgenSearchParams: ok');
 }
 
-// A cached search answer outlives the result store, which keeps only the newest results: every answer, cached
-// or not, puts its results back, so a download from it never says "expired".
-{
-    const store = new Map();
-    globalThis.caches = { default: { async match(req) { const b = store.get(req.url); return b && new Response(b); }, async put() {} } };
-    const ctx = { waitUntil() {}, passThroughOnException() {} };
-    for (const [q, extra] of [['cached plain', ''], ['cached stream', '&stream=1']]) {
-        const id = 'gone' + extra.length;
-        store.set('https://edge-cache.internal/search/all?mode=ebooks&q=' + encodeURIComponent(q),
-            JSON.stringify({ source: 'all', results: [{ id, title: 'T', source: 'Test', directUrl: 'https://files.example/t.epub' }], meta: {} }));
-        assert.equal(getResult(id), undefined);
-        const res = await worker.fetch(new Request('http://x/search/all?q=' + encodeURIComponent(q) + extra), {}, ctx);
-        assert.equal((await res.json()).results[0].id, id);
-        assert.equal(getResult(id)?.directUrl, 'https://files.example/t.epub', 'a cached result can be downloaded' + extra);
-    }
-    delete globalThis.caches;
-    console.log('cached results stay downloadable: ok');
-}

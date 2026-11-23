@@ -3,6 +3,10 @@
 // Only the curated collections below are searched. Plain mediatype:movies would also find millions of user
 // uploads, many of them not free to share. Add collection ids here to widen it (the id is the last part of
 // https://archive.org/details/<id>).
+//
+// Each word of the search must be in the title or the creator: the archive's search otherwise reads every field
+// (descriptions, subjects), and sorted by downloads it put its most popular films first whatever was searched.
+// Like the book search's Internet Archive results, these always go to "Other results" on the page (aside).
 const COLLECTIONS = ['feature_films', 'prelinger'];
 
 const VIDEO = /\.(mp4|m4v|mkv|webm|mov|avi|ogv|mpe?g)$/i;
@@ -13,6 +17,13 @@ const extOf = name => (String(name).match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerC
 // A file's length in the item metadata: seconds ("1234.5") or a clock ("1:02:03").
 const secs = v => { const t = String(v || ''); return t.includes(':') ? t.split(':').reduce((a, x) => a * 60 + (+x || 0), 0) : +t || 0; };
 const first = v => (Array.isArray(v) ? v[0] : v) || '';
+const STOP = new Set('a an and the of for to in on at by with from is are was be or as it its his her de la le les el los las del der die das und et y du des un une'.split(' '));
+// The archive query for a search (exported for the tests): every meaningful word in the title or the creator.
+export function titleQuery(query) {
+    const words = String(query || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(w => w.length > 1 || /\d/.test(w));
+    const key = words.filter(w => !STOP.has(w));
+    return (key.length ? key : words).slice(0, 12).map(w => `(title:${w} OR creator:${w})`).join(' AND ');
+}
 
 // The video file to download from an item's file list (exported for the tests).
 export function pickVideo(files) {
@@ -27,10 +38,13 @@ export default {
     kinds: ['movies'],
     about: 'Movies · public-domain feature films and Prelinger',
     colour: '#8FD0FF',
+    aside: true,
 
     async search(query, ctx) {
-        const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(query)}+AND+mediatype:movies+AND+collection:(${COLLECTIONS.join('+OR+')})`
-            + '&fl[]=identifier,title,creator,year,language,downloads&sort[]=downloads+desc&rows=25&page=1&output=json';
+        const q = titleQuery(query);
+        if (!q) return [];
+        const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(q)}+AND+mediatype:movies+AND+collection:(${COLLECTIONS.join('+OR+')})`
+            + '&fl[]=identifier,title,creator,year,language,downloads&rows=25&page=1&output=json';
         const data = await ctx.json(url);
         return ((data.response && data.response.docs) || []).filter(d => d.identifier).map(d => ({
             title: first(d.title) || d.identifier,

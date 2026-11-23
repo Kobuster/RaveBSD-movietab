@@ -24,7 +24,7 @@ const PYTHON = process.env.PYTHON || 'python3';
 export const QBT_CATEGORIES = ['all', 'anime', 'books', 'games', 'movies', 'music', 'pictures', 'software', 'tv'];
 export const TIMEOUT_MS = 28e3;       // plain (JSON API) searches: under the search's own 30 s deadline
 export const LONG_MS = 120e3;         // page searches: results stream in while the plugin runs
-const INFO_MS = 15e3, DOWNLOAD_MS = 11e3;
+const INFO_MS = 15e3, DOWNLOAD_MS = 9e3; // DOWNLOAD_MS: one of up to 3 tries at a .torrent
 const MAX_OUT = 4e6;                  // bytes of output read from one run
 
 // ── Running Python ───────────────────────────────────────────────────────────
@@ -240,15 +240,13 @@ function toResults(rows, mode) {
 }
 
 // A .torrent link becomes a stored file and a magnet with the same hash (see torrentfile.js).
-async function resolvePlugin(r, ctx) {
-    if (r.magnet || !r.torrentToken) return;
-    const p = pending.get(r.torrentToken);
-    if (!p) throw new Error('this result is too old, search again');
-    const out = await runPy(['download', p.file, p.url], DOWNLOAD_MS);
+// One try at the .torrent: the plugin's own download_torrent() (or qBittorrent's helper), then the file it wrote.
+async function fetchTorrentOnce(p, ms) {
+    const out = await runPy(['download', p.file, p.url], ms);
     // download_torrent() prints "<path> <url>"; the path is the first word.
     const line = out.out.trim().split('\n').filter(l => l.trim()).pop() || '';
     const file = line.split(' ')[0];
-    if (!file || !path.isAbsolute(file)) throw new Error(out.timedOut ? 'the .torrent took too long' : lastError(out.err) || 'the plugin gave no .torrent');
+    if (!file || !path.isAbsolute(file)) throw new Error(out.timedOut ? `no .torrent in ${Math.round(ms / 1000)} s` : lastError(out.err) || 'the plugin gave no .torrent');
     let buf;
     try {
         // Only temporary files the plugin just wrote (helpers.download_file uses the system temp folder).
@@ -257,7 +255,22 @@ async function resolvePlugin(r, ctx) {
         if (fs.statSync(real).size > MAX_BYTES) throw new Error('too big');
         buf = fs.readFileSync(real);
     } finally { fs.rm(file, { force: true }, () => {}); }
-    const t = await storeTorrent(buf);
+    // A site that sends an error page instead (saved under a .torrent name) is caught here.
+    try { return await storeTorrent(buf); } catch (e) { throw new Error('the site sent something that is not a .torrent'); }
+}
+
+// A .torrent link becomes a stored file and a magnet with the same hash (see torrentfile.js). Sites behind a VPN are
+// often slow or refuse once, so it is tried up to 3 times (the whole lookup stays within the 30 s a file link gets).
+async function resolvePlugin(r, ctx) {
+    if (r.magnet || !r.torrentToken) return;
+    const p = pending.get(r.torrentToken);
+    if (!p) throw new Error('this result is too old, search again');
+    let t, why = '';
+    for (let n = 1; n <= 3 && !t; n++) {
+        try { t = await fetchTorrentOnce(p, DOWNLOAD_MS); }
+        catch (e) { why = e.message; if (n < 3) await new Promise(ok => setTimeout(ok, 500 * n)); }
+    }
+    if (!t) throw new Error(why + ' (3 tries)');
     r.magnet = magnetFor(t); r.infoHash = t.hash; r.torrentFile = true;
     if (!r.filesize && t.size) r.filesize = t.size;
     pending.delete(r.torrentToken);

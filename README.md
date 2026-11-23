@@ -183,7 +183,7 @@ Everything RaveBSD saves is in the `data/` folder next to `compose.yaml`, and yo
 | `browser-profile/` | The background browser's saved state, including a passed Anna's Archive check |
 
 - Nothing is sent anywhere except to the sources you search and the sites your downloads come from. The only other requests are to [SLUM](https://open-slum.org) every 30 minutes for mirror status (switch it off under Libraries), to a public torrent cache (itorrents.org) when you press Torrent file on an audiobook, to GitHub when you press Check now (for updates) and to Project Gutenberg when you press Check connection, both in the admin panel under System. Outside Docker, the background browser is also downloaded once from Playwright when you install. None of them carry your searches.
-- Searches themselves are never saved, and they are not written to the logs. Recent results stay in memory for 10 minutes to speed up repeat searches and are gone after a restart.
+- Searches themselves are never saved, and they are not written to the logs. They are not cached either: every search asks the libraries again (so a library failing once never sticks), and results are gone after a restart. When a library fails, the log says which one and why, without your search words.
 - Stats can be switched off in the admin panel under Privacy and backup ("Keep stats"). Switching them off also deletes what was counted.
 
 ## Backup and restore
