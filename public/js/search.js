@@ -6,7 +6,7 @@
 // becomes a progress pill driven by the server's job events.
 import { $, $$, esc, api, icon, prefs, isPhone, size, toast, hideToast, toastId, copy, saveToDevice, sfx, anim, trapTab,
     paletteFor, spineFor, coverPalette, genCover, shortTitle, mix, rgba, hash, chevron, clientId, privPath } from './ui.js';
-import { app, bus, go, setBg, drawNav } from './app.js';
+import { app, bus, go, setBg, drawNav, noticesHtml } from './app.js';
 import { tidyName } from './rename.js';
 import { KIND_LIST, kindInfo } from './kinds.js';
 
@@ -51,6 +51,7 @@ export async function mount(el, { path, state }) {
     listen('done', e => jobDone(e.detail));
     listen('failed', e => jobFailed(e.detail.job));
     listen('shelf', syncShelf);
+    listen('status', () => refreshResults());
     syncJobs(app.jobs);
     root.addEventListener('click', onClick);
     root.addEventListener('change', onChange);
@@ -61,7 +62,7 @@ export async function mount(el, { path, state }) {
     root.addEventListener('pointerdown', onPointerDown);
     root.addEventListener('pointerup', onPointerUp);
     // Starting over: Discover (or the logo) pressed while Discover was already showing.
-    if (state && state.reset) { Object.assign(S, { q: '', adv: null, results: [], sources: [], answered: [], searching: false, error: '' }); S.seq++; app.lastResults = null; drawNav(); }
+    if (state && state.reset) { Object.assign(S, { q: '', adv: null, results: [], sources: [], answered: [], searching: false, error: '', broke: '' }); S.seq++; app.lastResults = null; drawNav(); }
     if (path === '/results') {
         // A shared or reloaded results link: run the search it names unless it is the one already showing.
         const want = fromUrl();
@@ -237,7 +238,7 @@ function searchAgain(q, adv) {
 // shows the progress in its heading and fills in as libraries answer.
 async function startSearch(q, adv, fromDiscover) {
     const seq = ++S.seq;
-    Object.assign(S, { q, adv, results: [], patches: {}, sources: [], slow: [], answered: [], status: {}, errors: {}, searching: true, finished: false, shown: false, error: '', sel: '', picked: '', page: 0, listN: 0, resolved: 0, toResolve: 0, asideOpen: false, asideN: 30, failOpen: false });
+    Object.assign(S, { q, adv, results: [], patches: {}, sources: [], slow: [], answered: [], status: {}, errors: {}, searching: true, finished: false, shown: false, error: '', broke: '', ended: false, sel: '', picked: '', page: 0, listN: 0, resolved: 0, toResolve: 0, asideOpen: false, asideN: 30, failOpen: false });
     resolveQueue.length = 0; abbQueue.length = 0;
     resetFilters();
     if (fromDiscover) toggleAdv(false);
@@ -261,6 +262,8 @@ async function startSearch(q, adv, fromDiscover) {
                 while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); if (line.trim() && seq === S.seq) onEvent(JSON.parse(line), flow); }
                 if (seq !== S.seq) { reader.cancel(); return; }
             }
+            // A stream always ends with its final line (or an error line). Without one, the connection was cut.
+            if (seq === S.seq && !S.ended) S.broke = brokeText();
         } else {
             // A repeat search answered from memory: everything at once.
             const j = await res.json();
@@ -272,13 +275,17 @@ async function startSearch(q, adv, fromDiscover) {
         }
     } catch (e) {
         if (seq !== S.seq) return;
-        S.error = e.message || 'The search failed';
+        // Cut off half-way (RaveBSD restarted, the tunnel or the phone dropped the connection: "Error in input stream",
+        // "network error"): what came in stays, with a way to search again. Not reached at all: say why.
+        if (S.sources.length && !S.ended) S.broke = brokeText();
+        else S.error = e.message || 'The search failed';
     }
     if (seq !== S.seq) return;
     S.searching = false; S.finished = true;
     if (flow && !flow.ended()) flow.allIn(); else { refreshResults(); preloadCovers(filtered().slice(0, 80).filter(r => r.coverUrl)); }
 }
 
+const brokeText = () => `The connection to RaveBSD broke after ${S.answered.length} of ${S.sources.length} librar${S.sources.length === 1 ? 'y' : 'ies'} answered`;
 // Once the results are on screen, the flow is over and later answers (qBittorrent plugins run up to 2 minutes)
 // redraw the page instead.
 const tick = flow => { if (flow && !flow.ended()) flow.progress(); else refreshSoon(); };
@@ -293,8 +300,8 @@ function onEvent(ev, flow) {
         tick(flow);
         return;
     }
-    if (ev.final) { setResults(ev.final.results); S.answered = S.sources.slice(); tick(flow); return; }
-    if (ev.error) S.error = ev.error;
+    if (ev.final) { S.ended = true; setResults(ev.final.results); S.answered = S.sources.slice(); tick(flow); return; }
+    if (ev.error) { S.ended = true; S.error = ev.error; }
 }
 // Every source but the slow plugins has answered.
 const quickIn = () => S.sources.every(s => S.slow.includes(s) || S.answered.includes(s));
@@ -493,8 +500,8 @@ function discoverFlow(seq) {
         drawNav('/results');
         page = renderResults({ hidden: true });
         if (!motion) return done(true);
-        label.textContent = S.error ? S.error : S.results.length ? `Found ${S.results.length} result${S.results.length === 1 ? '' : 's'}` : 'Nothing found';
-        label.style.color = S.error ? '#FF8A65' : '#5EEAB4';
+        label.textContent = S.error || S.broke || (S.results.length ? `Found ${S.results.length} result${S.results.length === 1 ? '' : 's'}` : 'Nothing found');
+        label.style.color = S.error || S.broke ? '#FF8A65' : '#5EEAB4';
         await wait(800);
         if (!alive()) return;
         // 3. Back into a search bar.
@@ -653,12 +660,13 @@ function renderResults({ hidden = false } = {}) {
     const list = filtered();
     const r = current(list);
     const audio = S.mode === 'audiobooks';
-    drawn = { hd: heading(list), fl: filters(phone), nb: needsBanner(), bd: body(list, r, view(), phone), as: asideView(phone) };
+    drawn = { hd: heading(list), fl: filters(phone), nb: needsBanner(), nt: noticeBlock(), bd: body(list, r, view(), phone), as: asideView(phone) };
     const html = `<div class="results${phone ? ' phone' : ''}${audio ? ' audio' : ''}" id="results"${hidden ? ' style="visibility:hidden"' : ''}>
         <main class="page rpage">
         ${resultsBar(phone)}
         ${drawn.hd}
         ${S.error && !S.results.length ? `<div class="banner coral"><span class="grow">${esc(S.error)}</span></div>` : ''}
+        ${drawn.nt}
         ${phone ? '' : drawn.nb || NO_NEEDS}
         ${drawn.fl}
         ${phone ? drawn.nb || NO_NEEDS : ''}
@@ -686,7 +694,7 @@ function refreshResults() {
     const page = $('#results');
     if (!page || location.pathname !== '/results') return;
     const list = filtered(), r = current(list), phone = isPhone();
-    const next = { hd: heading(list), fl: filters(phone), nb: needsBanner(), bd: body(list, r, view(), phone), as: asideView(phone) };
+    const next = { hd: heading(list), fl: filters(phone), nb: needsBanner(), nt: noticeBlock(), bd: body(list, r, view(), phone), as: asideView(phone) };
     const ae = document.activeElement;
     if (next.hd !== drawn.hd) { const h = $('.rhead-wrap', page); if (h) h.outerHTML = next.hd; if (ae && ae.id === 'rhead') $('#rhead', page).focus({ preventScroll: true }); }
     if (next.fl !== drawn.fl) {
@@ -695,6 +703,7 @@ function refreshResults() {
         if (keep) { const b = $('.filters ' + keep, page); if (b) b.focus({ preventScroll: true }); }
     }
     if (next.nb !== drawn.nb) { const nb = $('.needs', page); if (nb) nb.outerHTML = next.nb || NO_NEEDS; }
+    if (next.nt !== drawn.nt) { const nt = $('.rnotices', page); if (nt) nt.outerHTML = next.nt; }
     if (next.bd !== drawn.bd) {
         const focusSel = ae && ae.closest('#rbody') ? (ae.dataset.id || '') : '';
         $('#rbody', page).innerHTML = next.bd;
@@ -737,7 +746,7 @@ function heading(list) {
     const pending = S.toResolve - S.resolved;
     const parts = [];
     const left = S.sources.filter(x => !S.answered.includes(x));
-    if (left.length && left.every(x => S.slow.includes(x))) parts.push(`${left.length} torrent plugin${left.length === 1 ? '' : 's'} still searching`);
+    if (!S.broke && left.length && left.every(x => S.slow.includes(x))) parts.push(`${left.length} torrent plugin${left.length === 1 ? '' : 's'} still searching`);
     else if (total && answered < total) parts.push(`${answered} of ${total} libraries answered`);
     if (audio && !(total && answered < total)) {
         const bySrc = {};
@@ -750,7 +759,7 @@ function heading(list) {
     const missed = Object.keys(S.status).filter(k => S.status[k] === 'timeout' || S.status[k] === 'error');
     const showMissed = missed.length && (!S.searching || quickIn());
     const progress = total ? (answered / total) * (S.toResolve ? 0.5 + 0.5 * S.resolved / S.toResolve : 1) : 0;
-    const busy = (total && answered < total) || pending > 0 || S.searching;
+    const busy = !S.broke && ((total && answered < total) || pending > 0 || S.searching);
     if (n && list.length < n) parts.push(`${list.length} shown`);
     const fails = showMissed ? `<details class="rfail"${S.failOpen ? ' open' : ''}><summary>${missed.length === 1 ? esc(LIBS[missed[0]] || missed[0]) : missed.length + ' libraries'} failed or ran out of time · why</summary>
         <ul>${missed.map(k => `<li><b>${esc(LIBS[k] || k)}</b>${esc(S.errors[k] || (S.status[k] === 'timeout' ? 'ran out of time' : 'failed without a reason'))}</li>`).join('')}</ul></details>` : '';
@@ -759,6 +768,11 @@ function heading(list) {
         ${busy ? `<div class="rprog" role="progressbar" aria-label="Search progress" aria-valuenow="${Math.round(progress * 100)}" aria-valuemin="0" aria-valuemax="100"><div style="width:${Math.max(4, Math.round(progress * 100))}%"></div></div>` : ''}${fails}</div>`;
 }
 
+// A broken search (with what came in shown below it) and the server's notices for the admin (app.js).
+function noticeBlock() {
+    const broke = S.broke && mainCount() ? `<div class="banner coral"><span class="grow">${esc(S.broke)}. What came in before is below.</span><button type="button" class="btn outline sm" data-act="again">Search again</button></div>` : '';
+    return `<div class="rnotices">${broke}${noticesHtml(['source', 'plugin'])}</div>`;
+}
 // A hidden stand-in, so a banner that turns up while the page is open has a place to land.
 const NO_NEEDS = '<span class="needs" hidden></span>';
 function needsBanner() {
@@ -787,6 +801,7 @@ function filters(phone) {
 function body(list, r, v, phone) {
     if (!mainCount()) {
         if (S.searching) return `<div class="empty"><b>Asking the libraries…</b><span>Results show up here as they answer.</span></div>`;
+        if (S.broke) return `<div class="empty"><b>The search did not finish</b><span>${esc(S.broke)}.${S.results.length ? ' What did come in is under Other results.' : ''} Searching again asks every library afresh.</span><button type="button" class="btn yellow sm" data-act="again">Search again</button></div>`;
         const other = S.results.length;
         if (other) return `<div class="empty"><b>No match in the libraries</b><span>${other} other result${other === 1 ? '' : 's'} below share${other === 1 ? 's' : ''} no word with your search, or come from Internet Archive.${Object.keys(S.errors).length ? ' Some libraries failed: see why above.' : ''}</span></div>`;
         // Every tab but the two book ones has only drop-in scrapers and plugins: with none switched on there is nobody to ask.
@@ -1118,6 +1133,7 @@ function onClick(e) {
         }
         case 'filter': S.f[t.dataset.k] = t.dataset.v; S.sel = ''; S.page = 0; return refreshResults();
         case 'clear-filters': S.f = { ...S.f, fmt: 'all', link: 'any', len: 'any', narrator: '' }; return refreshResults();
+        case 'again': return startSearch(S.q, S.adv, false);
         case 'page': {
             const list = filtered();
             const p = Math.max(0, Math.min(Math.ceil(list.length / PER_SHELF) - 1, S.page + Number(t.dataset.v)));

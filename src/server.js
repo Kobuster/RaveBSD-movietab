@@ -20,7 +20,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream';
 import core, { setUserAgentMode, setCreds, annasStatus, annasVerifyUrl, annasPageState, annasRecheck, zlibStatus, zlibVerifyUrl, zlibPageState, zlibRecheck, mobilismStatus,
-    setResultDecorator, setSourcesOff, setGeneralSearch, setPluginTabs, setSearchGate, sourceHealth, getResult, currentUA } from './sources.js';
+    setResultDecorator, setSourcesOff, setGeneralSearch, setPluginTabs, setSearchGate, sourceHealth, getResult, currentUA, resetStreak } from './sources.js';
 import { setProfileDir, ensureBrowser, browserAvailable, restartBrowser, startVerification, verificationFrame, verificationHtml, verificationInput, stopVerification, reloadVerification, browserSandboxed } from './browser.js';
 import { DATA, settings, saveSettings, patchSettings, publicSettings, isPublic, publicForced, accessMode, statsFor, clearStats, stats, restoreStats } from './config.js';
 import * as auth from './auth.js';
@@ -32,6 +32,7 @@ import { refreshSlum, slumSummary } from './slum.js';
 import { fetchPublic, readCapped } from './netguard.js';
 import { refreshScrapers, listScrapers, scraperProblems, USER_DIR as SCRAPERS_DIR } from './scrapers.js';
 import { KIND_LIST } from './kinds.js';
+import * as notices from './notices.js';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const RENAME_JS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'rename.js');
@@ -120,6 +121,20 @@ async function libraryStatus() {
 // and have no tabs picked by hand), and whether it starts on (the old Libraries setting, for searches that do not say).
 const generalInfo = () => ({ plugins: listScrapers().filter(s => s.qbt && s.general && !settings.sources.tabs[s.id]).length, on: !!settings.sources.general });
 
+// The notices the app shows as banners (src/notices.js), in words. A failing source can be switched off from its
+// banner; a source already switched off has nothing to tell.
+const sourceName = id => (LIBRARIES.find(l => l.id === id) || listScrapers().find(s => s.id === id) || { name: id }).name;
+function noticeList() {
+    const off = new Set(settings.sources.off);
+    // A source switched off, or no longer there (its plugin file removed), has nothing more to say.
+    const gone = id => !LIBRARIES.some(l => l.id === id) && !listScrapers().some(s => s.id === id);
+    return notices.active().filter(n => !(n.kind === 'source' && (off.has(n.source) || gone(n.source)))).map(n => {
+        const base = { id: n.id, kind: n.kind, at: n.at, href: n.href || '', count: n.count || 0, text: n.text || '' };
+        if (n.kind === 'source') return { ...base, title: `${sourceName(n.source)} failed in the last ${n.streak} searches`, source: n.source, name: sourceName(n.source), canOff: true };
+        return { ...base, title: n.title || '' };
+    });
+}
+
 // Everything the nav badges and banners need, in one small object.
 // Non-admins get what their page needs and nothing about the server's libraries, folders or network.
 async function status(me) {
@@ -130,11 +145,14 @@ async function status(me) {
     };
     const libs = await libraryStatus();
     const needs = libs.list.filter(l => l.state === 'needsHuman' || l.state === 'error');
+    // A source with a notice is counted once, by its notice.
+    const told = noticeList(), noticed = new Set(told.filter(n => n.source).map(n => n.source));
     return {
         version: VERSION + (BUILD ? ' (' + BUILD + ')' : ''), mode: accessMode(),
         active: jobs.activeCount(me),
-        attention: needs.length + (settings.vpn.enabled && settings.vpn.tellOnDrop && vpn.up === false ? 1 : 0),
+        attention: needs.filter(l => !noticed.has(l.id)).length + told.length + (settings.vpn.enabled && settings.vpn.tellOnDrop && vpn.up === false ? 1 : 0),
         needs: needs.map(l => ({ id: l.id, name: l.name, state: l.state })),
+        notices: told,
         lowSpace: jobs.lowSpace,
         vpn: { enabled: settings.vpn.enabled, ...vpn, blocking: vpnBlocks() },
         passwordOn: auth.passwordOn(),
@@ -248,6 +266,14 @@ jobs.events.on('event', ev => {
         c.write(`data: ${JSON.stringify(rest)}\n\n`);
     }
 });
+// A new, changed or cleared notice: every page reads the status again.
+notices.onChange(() => jobs.events.emit('event', { type: 'status' }));
+// A promise that failed with nothing waiting on it is a bug, but stopping for it would end every running search and
+// direct download, so RaveBSD logs it, says so in the app, and carries on.
+process.on('unhandledRejection', e => { console.error('An error went unhandled (RaveBSD keeps running):', e); try { notices.problem(e, false); } catch (x) { /* nothing more to do */ } });
+// A thrown error nothing caught leaves the server in an unknown state, so RaveBSD still stops (Docker starts it
+// again), but writes down why first, so the app can say what happened after the restart.
+process.on('uncaughtException', e => { console.error(e); try { notices.problem(e, true); } catch (x) { /* nothing more to do */ } process.exit(1); });
 // Downloads queued while the tunnel was down start once it is back.
 onVpnChange(v => { jobs.events.emit('event', { type: 'vpn', up: v.up, error: v.error }); jobs.pump(); });
 setInterval(() => { dropStale(); for (const c of clients.keys()) c.write(': ping\n\n'); }, 25e3).unref();
@@ -306,6 +332,20 @@ async function api(req, res, url, me) {
         return send(res, 200, viewSettings(me));
     }
     if (p === '/api/status') return send(res, 200, await status(me));
+    // A notice's banner buttons: put it away, or switch off the source it is about.
+    if ((mm = p.match(/^\/api\/notices\/([^/]{1,300})\/(dismiss|off)$/)) && m === 'POST') {
+        let id = ''; try { id = decodeURIComponent(mm[1]); } catch (e) { /* not an id */ }
+        const n = notices.get(id);
+        if (!n) return send(res, 200, await status(me));
+        if (mm[2] === 'off') {
+            if (n.kind !== 'source' || !n.source) return send(res, 400, { error: 'This notice is not about a source' });
+            patchSettings({ sources: { off: [...new Set([...settings.sources.off, n.source])] } });
+            applySettings();
+            resetStreak(n.source);
+            notices.clear(n.id);
+        } else notices.dismiss(n.id);
+        return send(res, 200, await status(me));
+    }
     if (p === '/api/libraries') return send(res, 200, await libraryStatus());
     if (p === '/api/slum' && m === 'POST') { await refreshSlum(); return send(res, 200, slumSummary()); }
 
@@ -415,6 +455,13 @@ async function api(req, res, url, me) {
     }
     if (p === '/api/shelf/delete' && m === 'POST') { const b = await json(req); return send(res, 200, { deleted: await jobs.deleteItems((b.ids || []).map(String), me) }); }
     if ((mm = p.match(/^\/api\/shelf\/([a-f0-9]+)\/forget$/)) && m === 'POST') { jobs.forget(mm[1], me); return send(res, 200, { ok: true }); }
+    // Torrents and files taking space that nothing on the Shelf follows (admins only, like every route not in OPEN).
+    if (p === '/api/untracked' && m === 'GET') return send(res, 200, await jobs.checkUntracked());
+    if (p === '/api/untracked/remove' && m === 'POST') {
+        const b = await json(req);
+        if (!b || (typeof b.hash !== 'string' && typeof b.path !== 'string')) return send(res, 400, { error: 'Say which torrent or file' });
+        try { return send(res, 200, await jobs.removeUntracked({ hash: b.hash, path: b.path })); } catch (e) { return fail(res, e); }
+    }
 
     if (p === '/api/stats') {
         if (m === 'DELETE') { clearStats(); return send(res, 200, { ok: true }); }

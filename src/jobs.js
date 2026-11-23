@@ -20,6 +20,7 @@ import * as qbit from './qbit.js';
 import { vpnBlocks } from './vpn.js';
 import { listFiles, extractZip } from './zip.js';
 import { fetchPublic, readCapped } from './netguard.js';
+import * as notices from './notices.js';
 
 export const events = new EventEmitter();
 events.setMaxListeners(200);
@@ -36,7 +37,11 @@ let shelf = { items: [], jobs: [] };
 // that cannot be read at all stops the server, as starting empty would save over it.
 try { shelf = { items: [], jobs: [], ...readJson(SHELF_FILE) }; } catch (e) { if (e.damaged) setAside(SHELF_FILE); else cannotRead(SHELF_FILE, e); }
 // A direct download cannot continue after a restart; a torrent can (qBittorrent kept going).
-for (const j of shelf.jobs) if (j.how === 'direct' && !/^(failed)$/.test(j.state)) { j.state = 'failed'; j.error = 'RaveBSD restarted during the download'; }
+// Its half-written file goes, as it would have if the download had failed while running.
+for (const j of shelf.jobs) if (j.how === 'direct' && !/^(failed)$/.test(j.state)) {
+    j.state = 'failed'; j.error = 'RaveBSD restarted during the download';
+    if (j.part) { fs.rm(j.part, { force: true }, () => {}); delete j.part; }
+}
 // Older versions saved a job's AbortController, which comes back as {} and cannot abort anything.
 for (const j of shelf.jobs) delete j.ctrl;
 const save = () => writeJson(SHELF_FILE, shelf);
@@ -144,6 +149,11 @@ export async function startDownload(resultId, clientId, me) {
     // Asked twice at once (a double click): the second is handed the job the first just made.
     if (existing()) return pub(existing());
     const fp = fingerprint(r);
+    // The same torrent found again (another search, so another result id) joins the download that has it already.
+    // Two downloads of one torrent would share it in qBittorrent, and the first to give up would take it from the other.
+    const hash = hashOf(r);
+    const sameTorrent = hash && shelf.jobs.find(j => j.how === 'qbit' && j.hash === hash && j.state !== 'failed');
+    if (sameTorrent && !visitor) return pub(sameTorrent);
     if (visitor) {
         // Already on the server, or on its way: this visitor shares it instead of fetching it again.
         const have = shelf.items.find(i => i.fp === fp && !i.removedAt && !i.moved && fileFor(i));
@@ -155,7 +165,7 @@ export async function startDownload(resultId, clientId, me) {
         // The limit is per visitor cookie; the server-wide total, new ids per address (server.js) and running
         // downloads per address keep fresh cookies from adding up.
         const used = visitorUsage(me.vid);
-        const going = shelf.jobs.find(j => j.fp === fp && j.state !== 'failed');
+        const going = sameTorrent || shelf.jobs.find(j => j.fp === fp && j.state !== 'failed');
         if (used + Math.max(r.filesize || 0, going ? going.total || 0 : 0) > quota()) throw new Error(`That would go over your space here (${mb(used)} of ${mb(quota())} used). Remove something from your shelf first.`);
         if (going) { if (!going.owners.includes(me.vid)) going.owners.push(me.vid); save(); announceJobs(); return pub(going); }
         if (visitorsTotal() + (r.filesize || 0) > totalCap()) throw new Error('This server is full for now. Try again in a few days, when older downloads are cleared.');
@@ -172,7 +182,7 @@ export async function startDownload(resultId, clientId, me) {
     if (r.magnet) {
         if (!settings.qbit.enabled) throw new Error('qBittorrent is switched off in the admin panel');
         job.how = 'qbit'; job.link = r.magnet;
-        job.hash = String(r.infoHash || (r.magnet.match(/btih:([a-f0-9]{40})/i) || [])[1] || '').toLowerCase();
+        job.hash = hash;
     } else if (r.directUrl) {
         job.how = 'direct'; job.link = r.directUrl;
         if (/\/get\.php\?md5=/.test(r.directUrl) && r.md5) job.md5 = String(r.md5).toLowerCase();
@@ -186,9 +196,13 @@ export async function startDownload(resultId, clientId, me) {
     return pub(job);
 }
 
+// A result's torrent, by its info hash (40 hex characters), or '' when it is not a torrent.
+const hashOf = r => r && r.magnet ? String(r.infoHash || (r.magnet.match(/btih:([a-f0-9]{40})/i) || [])[1] || '').toLowerCase() : '';
+
 export function retry(jobId, me) {
     const j = shelf.jobs.find(x => x.id === jobId && x.state === 'failed' && canSee(me, x) && canChange(me, x));
     if (!j) throw new Error('Nothing to retry');
+    if (j.how === 'qbit' && j.hash && shelf.jobs.some(x => x !== j && x.how === 'qbit' && x.hash === j.hash && x.state !== 'failed')) throw new Error('This torrent is downloading already, in another entry on the Shelf');
     if (vpnBlocks()) throw new Error('The VPN tunnel is down, so downloads are paused');
     // The search result may still hold a fresher link (LibGen keys expire).
     const r = getResult(j.resultId);
@@ -216,7 +230,17 @@ async function drop(j) {
     shelf.jobs = shelf.jobs.filter(x => x !== j);
     if (j.ctrl) j.ctrl.abort();
     if (j.part) fs.rm(j.part, { force: true }, () => {});
-    if (j.how === 'qbit' && j.hash && j.state !== 'failed') await qbit.removeTorrent(j.hash, true).catch(() => {});
+    if (j.how === 'qbit' && j.hash && j.state !== 'failed') await releaseTorrent(j);
+}
+// The torrent j followed goes out of qBittorrent with its files, unless another download still follows it.
+async function releaseTorrent(j) {
+    if (!j.hash || shelf.jobs.some(x => x !== j && x.how === 'qbit' && x.hash === j.hash && x.state !== 'failed')) return;
+    await qbit.removeTorrent(j.hash, true).catch(() => {});
+}
+// A torrent given up for good: every download following it fails with the same reason, then it goes.
+async function giveUpTorrent(j, msg) {
+    for (const x of shelf.jobs.filter(x => x.how === 'qbit' && x.hash === j.hash && x.state !== 'failed')) fail(x, msg);
+    await qbit.removeTorrent(j.hash, true).catch(() => {});
 }
 
 function fail(j, msg) {
@@ -394,14 +418,13 @@ function watchTorrents() {
                 j.progress = Math.min(1, t.progress || 0); j.speed = t.dlspeed || 0; j.peers = (t.num_seeds || 0) + (t.num_leechs || 0);
                 j.total = t.size || t.total_size || j.total; j.bytes = Math.round(j.total * j.progress); j.eta = t.eta;
                 const vid = j.owner && j.owner.type === 'visitor' && (j.owners || [])[0];
-                if (vid && j.total > quota() - visitorUsage(vid, j)) { await qbit.removeTorrent(j.hash, true).catch(() => {}); fail(j, `That would go over your space here (${mb(quota())} each)`); continue; }
+                if (vid && j.total > quota() - visitorUsage(vid, j)) { fail(j, `That would go over your space here (${mb(quota())} each)`); await releaseTorrent(j); continue; }
                 // A magnet first needs its file list from peers. With nobody sharing it, that never comes: the job says
                 // it is looking for peers, and gives up after META_LIMIT_MS with that reason instead of sitting at 0 %.
                 if (FETCHING_META.test(t.state)) {
                     if (!j.metaSince) { j.metaSince = Date.now(); j.wait = 'peers'; save(); }
                     if (Date.now() - j.metaSince > META_LIMIT_MS) {
-                        await qbit.removeTorrent(j.hash, true).catch(() => {});
-                        fail(j, `Nobody is sharing this torrent right now: no peer sent its file list in ${Math.round(META_LIMIT_MS / 60e3)} minutes. Try again later, or pick another result.`);
+                        await giveUpTorrent(j, `Nobody is sharing this torrent right now: no peer sent its file list in ${Math.round(META_LIMIT_MS / 60e3)} minutes. Try again later, or pick another result.`);
                         continue;
                     }
                 } else if (j.metaSince) { delete j.metaSince; if (j.wait === 'peers') j.wait = ''; save(); }
@@ -451,8 +474,7 @@ async function spaceGate(seen) {
             continue;
         }
         if (need > freeable) {
-            await qbit.removeTorrent(j.hash, true).catch(() => {});
-            fail(j, `Too big for this server: it needs ${gb(need)}, and even with everything else RaveBSD keeps there gone, only ${gb(Math.max(0, freeable))} would be free`);
+            await giveUpTorrent(j, `Too big for this server: it needs ${gb(need)}, and even with everything else RaveBSD keeps there gone, only ${gb(Math.max(0, freeable))} would be free`);
             continue;
         }
         // Oldest first: a younger torrent does not jump the queue, even if it would fit.
@@ -796,6 +818,113 @@ export async function tidy(now = Date.now()) {
     }
     if (changed) { shelfKeys = onShelfKeys(); save(); emit('shelf', {}); }
 }
+
+// ── Untracked: taking space, followed by nothing ─────────────────────────────
+// Torrents in qBittorrent that no download on the Shelf follows (cancelled while qBittorrent could not be reached,
+// a failed download taken off the list, or added some other way), and files in qBittorrent's download folder
+// that no torrent owns. Both take space nobody sees, so the Shelf lists them for admins with a Remove button,
+// and a notice says how much. Nothing here goes without that click.
+const UNTRACKED_GRACE_MS = 10 * 60e3; // anything newer may still be on its way somewhere
+const within = (a, b) => a === b || a.startsWith(b.endsWith(path.sep) ? b : b + path.sep); // a is b, or under b
+// Bytes a file or folder really takes on the disk (allocated blocks: a preallocated torrent counts in full), and
+// how many files it holds. Stops counting after 50,000 entries.
+async function measure(p, budget = { n: 50000 }) {
+    let st; try { st = await fsp.lstat(p); } catch (e) { return { bytes: 0, files: 0 }; }
+    if (--budget.n < 0) return { bytes: 0, files: 0 };
+    const own = typeof st.blocks === 'number' ? st.blocks * 512 : st.size;
+    if (!st.isDirectory()) return { bytes: own, files: 1 };
+    const out = { bytes: own, files: 0 };
+    let names = []; try { names = await fsp.readdir(p); } catch (e) { return out; }
+    for (const n of names) { const m = await measure(path.join(p, n), budget); out.bytes += m.bytes; out.files += m.files; }
+    return out;
+}
+const contentOf = t => path.resolve(qbit.mapPath(t.content_path || path.join(t.save_path || '', t.name || '')));
+// Folders that are never leftovers, whatever is mounted where: the shelves, RaveBSD's own data and code.
+const keepRoots = () => [...KINDS.map(dirFor), DATA, process.cwd(), process.env.SCRAPERS_DIR || ''].filter(Boolean).map(p => path.resolve(p));
+async function leftoverFiles(torrents) {
+    const owned = torrents.map(contentOf);
+    const keep = keepRoots();
+    // qBittorrent's download folder as RaveBSD sees it, and any other folder a torrent saves to. A folder that
+    // holds RaveBSD itself or the system (a mapping to "/") is never looked through.
+    const roots = [...new Set([settings.qbit.mapTo, ...torrents.map(t => t.save_path ? qbit.mapPath(t.save_path) : '')].filter(Boolean).map(p => path.resolve(p)))]
+        .filter(r => r !== path.parse(r).root && !within(process.cwd(), r) && !within('/etc', r) && !within('/usr', r));
+    const out = [], seen = new Set(), now = Date.now();
+    const visit = async (root, dir, depth) => {
+        let names; try { names = await fsp.readdir(dir); } catch (e) { return; }
+        for (const n of names) {
+            const p = path.join(dir, n);
+            if (seen.has(p)) continue; seen.add(p);
+            if (keep.some(k => within(p, k)) || owned.some(o => within(p, o))) continue; // a shelf, or a torrent's own files
+            // A folder with torrents or shelves inside (a category folder, one parent for everything) is looked into.
+            if (owned.some(o => within(o, p)) || keep.some(k => within(k, p))) { if (depth < 4) await visit(root, p, depth + 1); continue; }
+            let st; try { st = await fsp.lstat(p); } catch (e) { continue; }
+            if (now - st.mtimeMs < UNTRACKED_GRACE_MS) continue;
+            const m = await measure(p);
+            if (st.isDirectory() && !m.files) continue; // an empty folder takes no space worth a line
+            out.push({ path: p, name: path.relative(root, p) || n, bytes: m.bytes, files: m.files, folder: st.isDirectory(), modifiedAt: st.mtimeMs });
+        }
+    };
+    for (const r of roots) { seen.add(r); await visit(r, r, 0); }
+    return out.sort((a, b) => b.bytes - a.bytes);
+}
+// What is untracked now. ok false: qBittorrent could not be asked, so nothing can be said about its folder either.
+export async function untracked() {
+    if (!settings.qbit.enabled) return { ok: true, torrents: [], files: [] };
+    let torrents;
+    try { torrents = await qbit.allTorrents(); } catch (e) { return { ok: false, error: 'Could not reach qBittorrent', torrents: [], files: [] }; }
+    const live = new Set(shelf.jobs.filter(j => j.how === 'qbit' && j.hash && j.state !== 'failed').map(j => j.hash));
+    const failedBy = new Map(shelf.jobs.filter(j => j.how === 'qbit' && j.hash && j.state === 'failed').map(j => [j.hash, j]));
+    const now = Date.now(), list = [];
+    for (const t of torrents) {
+        const hash = String(t.hash || '').toLowerCase();
+        if (!hash || live.has(hash) || now - (t.added_on || 0) * 1000 < UNTRACKED_GRACE_MS) continue;
+        // A torrent still without its file list may name no content of its own (its path is the download folder
+        // itself): it has nothing on the disk yet, and the folder is not its size.
+        const own = contentOf(t), bare = !t.content_path || own === path.resolve(qbit.mapPath(t.save_path || ''));
+        const f = failedBy.get(hash), m = bare ? { bytes: 0 } : await measure(own);
+        list.push({
+            hash, name: String(t.name || hash), state: String(t.state || ''), finished: qbit.isComplete(t), progress: t.progress || 0,
+            size: t.size || t.total_size || 0, bytes: m.bytes, addedAt: (t.added_on || 0) * 1000, category: String(t.category || ''),
+            ...(f ? { failed: f.error || 'its download failed' } : {}),
+        });
+    }
+    // Files only while nothing is being filed: a download moving into the shelf is briefly owned by no torrent.
+    const files = shelf.jobs.some(j => j.state === 'renaming') ? [] : await leftoverFiles(torrents);
+    return { ok: true, torrents: list.sort((a, b) => b.bytes - a.bytes), files };
+}
+const fmtBytes = n => n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : Math.max(1, Math.round(n / 1e6)) + ' MB';
+// The notice that says how much space untracked things take. A dismissed one shows again when the list changes.
+export async function checkUntracked() {
+    const u = await untracked();
+    if (!u.ok) return u; // qBittorrent away: the notice stays as it was
+    const n = u.torrents.length, m = u.files.length;
+    if (!n && !m) { notices.clear('space'); return u; }
+    const bytes = u.torrents.reduce((a, t) => a + t.bytes, 0) + u.files.reduce((a, f) => a + f.bytes, 0);
+    const what = [n ? `${n} torrent${n === 1 ? '' : 's'}` : '', m ? `${m} leftover file${m === 1 ? '' : 's'} or folder${m === 1 ? '' : 's'}` : ''].filter(Boolean).join(' and ');
+    notices.set('space', {
+        kind: 'space', href: '/shelf#untracked', key: [...u.torrents.map(t => t.hash), ...u.files.map(f => f.path)].sort().join('|'),
+        title: `${what} take${n + m === 1 ? 's' : ''} ${fmtBytes(bytes)}, and nothing on the Shelf follows ${n + m === 1 ? 'it' : 'them'}`,
+        text: 'They are listed on the Shelf, where you can remove them or leave them be.',
+    });
+    return u;
+}
+// Removes one untracked torrent (with its files) or one leftover, only if it is still untracked right now.
+export async function removeUntracked({ hash, path: p }) {
+    const u = await untracked();
+    if (!u.ok) throw new Error(u.error);
+    if (hash) {
+        const t = u.torrents.find(x => x.hash === String(hash).toLowerCase());
+        if (!t) throw new Error('That torrent is not untracked any more');
+        await qbit.removeTorrent(t.hash, true);
+    } else {
+        const f = u.files.find(x => x.path === p);
+        if (!f) throw new Error('That is not a leftover any more');
+        await fsp.rm(f.path, { recursive: true, force: true });
+    }
+    return checkUntracked();
+}
+setInterval(() => { checkUntracked().catch(() => {}); }, 15 * 60e3).unref();
+setTimeout(() => { checkUntracked().catch(() => {}); }, 90e3).unref();
 
 setInterval(() => { checkMoved(); checkSpace(); }, 60e3).unref();
 setInterval(tidy, 3600e3).unref();

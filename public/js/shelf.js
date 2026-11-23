@@ -1,7 +1,7 @@
 // The Shelf page: what is downloading to the server, what is on it, saving to this device, and Stats.
 import { $, $$, esc, api, icon, size, when, plural, toast, copy, saveToDevice, showMenu, closeMenu, confirmBox, anim, prefs,
     paletteFor, genCover, isPhone, priv, privPath, patchHtml } from './ui.js';
-import { app, bus, go, isAdmin, drawNav } from './app.js';
+import { app, bus, go, isAdmin, drawNav, noticesHtml } from './app.js';
 import { applyTemplate, singleFileAudiobook, folderPath } from './rename.js';
 import { KIND_LIST, kindInfo } from './kinds.js';
 
@@ -16,12 +16,14 @@ export async function mount(el, { path }) {
     listen('shelf', () => load());
     listen('failed', () => load());
     // The low-space flag comes with the status; when it flips, the free-space figure is read again too.
-    listen('status', () => { if (!!(app.status && app.status.lowSpace) !== lowDrawn) load(); else drawBanners(); });
+    listen('status', () => { if (!!(app.status && app.status.lowSpace) !== lowDrawn) load(); else drawBanners(); if (spaceNotice() !== looseFor) loadUntracked(); });
     listen('settings', () => drawBanners());
     root.innerHTML = frame('books', `<div id="banners"></div></section>
         <section aria-label="On the shelf" class="sset" id="items"></section>
-        <div class="shelf-grid"><section class="dlcol" aria-label="Downloading to the server" id="jobs"></section>${isAdmin() ? '<aside class="side" aria-label="Server setup at a glance" id="side"></aside>' : ''}</div>`);
+        <div class="shelf-grid"><section class="dlcol" aria-label="Downloading to the server" id="jobs"></section>${isAdmin() ? '<aside class="side" aria-label="Server setup at a glance" id="side"></aside>' : ''}</div>
+        ${isAdmin() ? '<section class="sset loose" aria-label="Taking space, followed by nothing" id="untracked" hidden></section>' : ''}`);
     await load();
+    loadUntracked();
     if (isAdmin() && app.settings.qbit.enabled) api('/api/qbit/test', { body: {} }).then(r => { qb = r; drawSide(); }).catch(() => { qb = { ok: false }; drawSide(); });
 }
 export function unmount() { for (const [t, fn] of onBus) bus.removeEventListener(t, fn); onBus = []; selecting = false; picked.clear(); closeMenu(); }
@@ -53,7 +55,7 @@ function drawBanners() {
     const el = $('#banners'); if (!el || !data) return;
     const s = app.settings, st = app.status || {};
     lowDrawn = !!st.lowSpace;
-    let out = '';
+    let out = noticesHtml();
     if (st.vpn && st.vpn.enabled && s.vpn.tellOnDrop && st.vpn.up === false) out += `<div class="banner coral" role="alert"><span class="grow">The VPN tunnel is down${st.vpn.blocking ? ', so searching and downloading are paused until it is back' : ''}. <span style="font-weight:500;color:var(--text2)">${esc(st.vpn.error || '')}</span></span><a class="btn outline sm" href="/admin#vpn">VPN settings</a></div>`;
     if (st.lowSpace && data.space) {
         const free = Math.min(...Object.values(data.space).map(x => x.free || Infinity));
@@ -134,6 +136,44 @@ function drawJobs() {
         + (active.length ? active.map(jobCard).join('') : `<div class="empty" style="padding:28px"><b style="font-size:19px">Nothing downloading</b><span>Find a book and press Download to server. It shows up here while the server fetches it.</span><a class="btn yellow sm" href="/">Find something to read</a></div>`));
 }
 
+// ── Taking space, followed by nothing (admins) ───────────────────────────────
+// Torrents qBittorrent still has that no download here follows, and files in its download folder that no torrent
+// owns (untracked in jobs.js). Nobody would see them otherwise. Remove asks first; nothing goes by itself.
+let loose = null, looseFor = null;
+const spaceNotice = () => { const n = ((app.status && app.status.notices) || []).find(x => x.kind === 'space'); return n ? n.title : ''; };
+async function loadUntracked() {
+    if (!isAdmin() || !app.settings.qbit.enabled) return;
+    looseFor = spaceNotice();
+    try { loose = await api('/api/untracked'); } catch (e) { loose = { ok: false, error: e.message, torrents: [], files: [] }; }
+    drawUntracked();
+}
+function torrentState(t) {
+    const p = Math.round((t.progress || 0) * 100);
+    if (t.finished) return 'finished, still in qBittorrent';
+    if (/^(metaDL|forcedMetaDL)$/.test(t.state)) return 'still looking for its file list';
+    if (/^(stoppedDL|pausedDL)$/.test(t.state)) return `stopped at ${p}%`;
+    return `${t.state} at ${p}%`;
+}
+function drawUntracked() {
+    const el = $('#untracked'); if (!el) return;
+    const ts = (loose && loose.torrents) || [], fs = (loose && loose.files) || [];
+    if (!loose || (loose.ok && !ts.length && !fs.length)) { el.hidden = true; patchHtml(el, ''); return; }
+    el.hidden = false;
+    if (!loose.ok) { patchHtml(el, `<div class="items-h"><h2 class="h2">Taking space, followed by nothing</h2><span class="desc">Could not check: ${esc(loose.error || 'qBittorrent did not answer')}.</span></div>`); return; }
+    const total = ts.reduce((a, t) => a + t.bytes, 0) + fs.reduce((a, f) => a + f.bytes, 0);
+    const tRow = t => `<div class="item"><span class="bar14" aria-hidden="true" style="background:#D78FE0"></span>
+        <div class="it"><b>${esc(t.name)}</b><span class="path">${esc(torrentState(t))} · ${size(t.bytes) || '0 MB'} on the disk${t.size > t.bytes ? ' of ' + size(t.size) : ''} · added ${esc(when(t.addedAt))}${t.category ? ' · ' + esc(t.category) : ''}</span>
+        ${t.failed ? `<span class="failtxt">Its download failed: ${esc(t.failed)}</span>` : ''}</div>
+        <button type="button" class="btn danger sm" data-act="loose-torrent" data-hash="${esc(t.hash)}">Remove</button></div>`;
+    const fRow = f => `<div class="item"><span class="bar14" aria-hidden="true" style="background:#8E8AB8"></span>
+        <div class="it"><b>${privPath(f.name)}</b><span class="path">${f.folder ? esc(plural(f.files, 'file')) + ' · ' : ''}${size(f.bytes)} · last changed ${esc(when(f.modifiedAt))}</span></div>
+        <button type="button" class="btn danger sm" data-act="loose-file" data-path="${esc(f.path)}">Remove</button></div>`;
+    patchHtml(el, `<div class="items-h"><h2 class="h2">Taking space, followed by nothing <span class="count">${ts.length + fs.length}</span></h2>
+        <span class="desc">${size(total)} on the server that no download here follows. Leave them, or remove them for good.</span></div>
+        ${ts.length ? `<h3 class="h-sub" style="font-size:20px">Torrents in qBittorrent</h3><div class="items">${ts.map(tRow).join('')}</div>` : ''}
+        ${fs.length ? `<h3 class="h-sub" style="font-size:20px">Left in qBittorrent's download folder</h3><div class="items">${fs.map(fRow).join('')}</div>` : ''}`);
+}
+
 // ── Side cards ───────────────────────────────────────────────────────────────
 function drawSide() {
     const el = $('#side'); if (!el || !data) return;
@@ -208,6 +248,16 @@ async function click(e) {
             await api('/api/jobs/' + id, { method: 'DELETE' }); return load();
         }
         case 'retry': try { await api(`/api/jobs/${id}/retry`, { method: 'POST' }); } catch (err) { toast(err.message); } return load();
+        case 'loose-torrent': {
+            const tt = loose && loose.torrents.find(x => x.hash === t.dataset.hash); if (!tt) return;
+            if (!(await confirmBox('Remove this torrent?', `“${tt.name}” goes out of qBittorrent, with the ${size(tt.bytes) || '0 MB'} of its files on the server.`, 'Remove'))) return;
+            loose = await api('/api/untracked/remove', { body: { hash: tt.hash } }); looseFor = spaceNotice(); toast('Removed'); return drawUntracked();
+        }
+        case 'loose-file': {
+            const f = loose && loose.files.find(x => x.path === t.dataset.path); if (!f) return;
+            if (!(await confirmBox(`Remove this ${f.folder ? 'folder' : 'file'}?`, `${f.name} (${size(f.bytes)}) is deleted from the server for good.`, 'Remove'))) return;
+            loose = await api('/api/untracked/remove', { body: { path: f.path } }); looseFor = spaceNotice(); toast('Removed'); return drawUntracked();
+        }
         case 'save': saveToDevice(id); setTimeout(load, 1500); return;
         case 'select': selecting = !selecting; picked.clear(); return drawItems();
         case 'pick': picked.has(id) ? picked.delete(id) : picked.add(id); return drawItems();

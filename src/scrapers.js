@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { MODES } from './kinds.js';
 import { loadPlugins } from './qbtplugins.js';
+import * as notices from './notices.js';
 
 const BUILT_IN = path.join(path.dirname(fileURLToPath(import.meta.url)), 'scrapers');
 export const USER_DIR = path.resolve(process.env.SCRAPERS_DIR || path.join(process.cwd(), 'scrapers'));
@@ -98,6 +99,14 @@ export function refreshScrapers(force = false) {
         }
         errs.push(...plugins.problems);
         active = next; problems = errs; lastScan = Date.now();
+        // Each file that could not be loaded gets a notice in the app; fixed or removed, its notice goes.
+        const ids = new Set();
+        for (const p of errs) {
+            const id = `plugin:${p.from}/${p.file}`;
+            ids.add(id);
+            notices.set(id, { kind: 'plugin', title: `${p.file} could not be loaded`, text: p.error, href: '/admin#libraries' });
+        }
+        notices.clearOthers('plugin:', ids);
     })().finally(() => { scanning = null; });
     return scanning;
 }

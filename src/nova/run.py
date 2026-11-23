@@ -16,6 +16,14 @@ import urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+def compat():
+    # Plugins written for an older qBittorrent import names its helpers.py has since renamed:
+    # `headers` is `_headers` since helpers 1.61. The old name points at the same dict.
+    import helpers
+    if not hasattr(helpers, 'headers') and hasattr(helpers, '_headers'):
+        helpers.headers = helpers._headers
+
+
 def load(file):
     file = os.path.abspath(file)
     name = os.path.splitext(os.path.basename(file))[0]
@@ -23,6 +31,7 @@ def load(file):
     for p in (os.path.dirname(file), HERE):
         if p not in sys.path:
             sys.path.insert(0, p)
+    compat()
     spec = importlib.util.spec_from_file_location(name, file)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod

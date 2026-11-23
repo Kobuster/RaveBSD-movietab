@@ -1,7 +1,7 @@
 // Settings: one page in sections, with a section index. Switches and choices save as soon as they change;
 // the forms for logins, qBittorrent and the VPN have their own Save buttons.
 import { $, $$, esc, api, icon, prefs, toast, sfx, copy, confirmBox, chevron, sw, segBtns, ago, size, plural, isPhone, anim, priv, patchHtml } from './ui.js';
-import { app, bus, refreshSettings, refreshStatus, drawNav, isAdmin, login } from './app.js';
+import { app, bus, go, refreshSettings, refreshStatus, drawNav, isAdmin, login } from './app.js';
 import { applyTemplate, folderPath, TOKENS } from './rename.js';
 import { KIND_LIST, kindInfo } from './kinds.js';
 import { openVerify } from './verify.js';
@@ -63,11 +63,13 @@ function draw() {
         <footer class="site"><div class="lockup" style="max-width:280px"><img class="a" src="/img/lockup-happy-reading.png" alt="Happy reading!"><img class="b" src="/img/lockup-book-search.png" alt="" aria-hidden="true"></div>
         <span>RaveBSD ${esc((app.status && app.status.version) || '')} · ${esc(location.host)}</span></footer>`;
 }
-// What the Settings badge counts, and where it lives on this page: a library card, the library list, or the VPN.
+// What the Settings badge counts, and where it lives: a library card, the library list, the VPN, or a notice
+// (app.js), whose banner is on the Shelf unless it is about a library or plugin.
 function attention() {
-    const s = app.status || {}, n = (s.needs || [])[0];
+    const s = app.status || {}, n = (s.needs || [])[0], nt = (s.notices || [])[0];
     const cards = { annas: '.needcards .yellow', zlibrary: '[data-form="zlib"]', mobilism: '[data-form="mobilism"]' };
     if (n) return { label: n.name, sel: cards[n.id] || '#libs-list', open: !cards[n.id] };
+    if (nt) return nt.kind === 'source' || nt.kind === 'plugin' ? { label: nt.title, sel: '#libs-list', open: true } : { label: nt.title, href: nt.kind === 'space' ? '/shelf#untracked' : '/shelf' };
     return s.attention ? { label: 'VPN tunnel', sel: '#vpn' } : null;
 }
 function attnBar() {
@@ -76,6 +78,7 @@ function attnBar() {
 }
 function goAttention() {
     const a = attention(); if (!a) return;
+    if (a.href) return go(a.href);
     if (a.open && !ui.libsOpen) { ui.libsOpen = true; drawSection('libraries'); }
     const t = $(a.sel, root); if (!t) return;
     t.scrollIntoView({ behavior: prefs.motion ? 'smooth' : 'auto', block: 'center' });

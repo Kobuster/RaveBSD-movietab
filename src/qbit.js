@@ -79,6 +79,13 @@ export async function addTorrentFile(buf, name = 'download.torrent') {
     if (typeof r === 'string' && /fail/i.test(r)) throw new Error('qBittorrent did not accept the .torrent file');
 }
 
+// Every torrent qBittorrent has (any category). Throws when it cannot be reached.
+export async function allTorrents() {
+    const list = await call('/api/v2/torrents/info');
+    if (!Array.isArray(list)) throw new Error('qBittorrent sent no torrent list');
+    return list;
+}
+
 export async function torrentInfo(hash) {
     const list = await call('/api/v2/torrents/info?hashes=' + encodeURIComponent(hash));
     return Array.isArray(list) ? list[0] || null : null;

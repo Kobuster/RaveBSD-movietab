@@ -71,12 +71,26 @@ function prepareHome() {
 }
 
 // The last meaningful line of a Python error, for the admin panel. A missing package is said plainly.
+// A site that could not be reached is the cause, not what the plugin tripped over next: qBittorrent's retrieve_url
+// only logs "Retrieve URL error. Reason: '...'. URL: '...'." and hands back an empty page, which most plugins then
+// fail to read (IndexError, KeyError and the like). That first unreachable address is named instead.
 export function lastError(err) {
     const text = String(err || '');
     const mod = text.match(/ModuleNotFoundError: No module named '([^']+)'/);
     if (mod) return `needs the Python package "${mod[1].split('.')[0]}", which is not in the image`;
     if (/CERTIFICATE_VERIFY_FAILED/.test(text)) return 'could not check the site\'s HTTPS certificate (no certificates in the image?)';
+    const unreachable = text.match(/Retrieve URL error\. Reason: '(.*?)'\. URL: '(.*?)'/);
+    if (unreachable) return `could not reach ${hostOf(unreachable[2])}: ${why(unreachable[1])}`;
     return text.trim().split('\n').filter(l => l.trim() && !/^\s/.test(l) && !/Warning:/.test(l)).pop() || '';
+}
+const hostOf = u => { try { return new URL(u).host; } catch (e) { return u.slice(0, 80) || 'the site'; } };
+// urllib's reasons in plain words where they are common; anything else as it came.
+function why(reason) {
+    if (/Name or service not known|Temporary failure in name resolution|nodename nor servname|No address associated/i.test(reason)) return 'its address does not resolve (the site may be gone, or have moved)';
+    if (/timed out/i.test(reason)) return 'it did not answer in time';
+    if (/Connection refused/i.test(reason)) return 'it refused the connection';
+    if (/Connection reset/i.test(reason)) return 'it dropped the connection';
+    return reason.slice(0, 120) || 'no reason given';
 }
 // Errors a plugin printed but did not raise (qBittorrent's retrieve_url only logs a failed request and returns "").
 const printedError = err => String(err || '').split('\n').some(l => /error|exception|traceback|failed|refused|timed out/i.test(l) && !/Warning:/.test(l));

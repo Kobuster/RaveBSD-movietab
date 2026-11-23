@@ -663,3 +663,13 @@ pre.code { margin: 0; padding: 14px 16px; border-radius: 14px; background: #0807
 .fseg.gen button[aria-pressed="true"]:focus-visible { outline-color: var(--ink); }
 .dgenrow { position: absolute; left: 0; right: 0; top: calc(44dvh + 150px); display: flex; justify-content: center; }
 .discover.phone .dgenrow { top: calc(44dvh + 170px); }
+
+/* Notices (noticesHtml in app.js): a problem the server wants the admin to know about, with its buttons. */
+.banner.notice .ntext { display: block; margin-top: 4px; font-size: 14px; font-weight: 500; color: var(--text2); overflow-wrap: anywhere; }
+.banner.notice .nwhen { font-weight: 500; color: var(--text2); }
+.banner.notice .nbtns { display: flex; flex-wrap: wrap; gap: 8px; }
+.rnotices { display: flex; flex-direction: column; gap: 10px; }
+.rnotices:empty { display: none; }
+/* The Shelf's "Taking space, followed by nothing" list (admins). */
+.loose .h-sub { margin-top: 6px; }
+.loose .item .it .path { overflow-wrap: anywhere; }

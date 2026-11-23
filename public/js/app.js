@@ -1,6 +1,6 @@
 // The page shell: decides between setup, sign-in and the app, draws the nav, routes between pages and
 // keeps a live connection (/events) so downloads, the shelf and the nav badges move together.
-import { $, esc, api, icon, prefs, applyMotion, applyPrivate, setPublicMode, toast, hideToast, toastId, isPhone, clientId, saveToDevice, patchHtml } from './ui.js';
+import { $, esc, api, icon, prefs, applyMotion, applyPrivate, setPublicMode, toast, hideToast, toastId, isPhone, clientId, saveToDevice, patchHtml, ago } from './ui.js';
 
 applyMotion();
 applyPrivate();
@@ -93,7 +93,45 @@ export function showChrome(show) { $('#topnav').hidden = !show; $('#tabbar').sty
 
 // ── Status and live events ───────────────────────────────────────────────────
 export async function refreshStatus() {
-    try { app.status = await api('/api/status'); drawNav(); emit('status', app.status); } catch (e) { /* offline */ }
+    try { app.status = await api('/api/status'); drawNav(); emit('status', app.status); announceNotices(); } catch (e) { /* offline */ }
+}
+
+// ── Notices ──────────────────────────────────────────────────────────────────
+// What the server wants the admin to know (src/notices.js): a library or plugin failing search after search, a
+// plugin that does not load, an error that stopped RaveBSD, space taken by things nothing follows. The Shelf and
+// the results put noticesHtml() with their banners; the buttons work wherever it is drawn (the handler below).
+// kinds: only these (the results page shows the ones about libraries and plugins; the Shelf shows them all).
+export function noticesHtml(kinds) {
+    if (!isAdmin()) return '';
+    return ((app.status && app.status.notices) || []).filter(n => !kinds || kinds.includes(n.kind)).map(n => {
+        const when = n.count > 1 ? ` (${n.count} times, last ${ago(n.at)})` : n.kind === 'crash' ? ` (${ago(n.at)})` : '';
+        const go = n.href ? `<a class="btn outline sm" href="${esc(n.href)}">${n.kind === 'space' ? 'Show them' : 'Libraries'}</a>` : '';
+        return `<div class="banner coral notice" data-notice="${esc(n.id)}" role="status"><span class="grow">${esc(n.title)}<span class="nwhen">${esc(when)}</span>${n.text ? ` <span class="ntext">${esc(n.text)}</span>` : ''}</span>
+            <span class="nbtns">${n.canOff ? `<button type="button" class="btn outline sm" data-notice-act="off">Switch ${esc(n.name)} off</button>` : ''}${go}<button type="button" class="btn outline sm" data-notice-act="dismiss">${n.kind === 'crash' ? 'OK' : 'Hide'}</button></span></div>`;
+    }).join('');
+}
+document.addEventListener('click', async e => {
+    const b = e.target.closest('[data-notice-act]'), box = b && b.closest('[data-notice]');
+    if (!box) return;
+    b.disabled = true;
+    try {
+        app.status = await api(`/api/notices/${encodeURIComponent(box.dataset.notice)}/${b.dataset.noticeAct}`, { method: 'POST' });
+        drawNav(); emit('status', app.status);
+        if (b.dataset.noticeAct === 'off') { toast('Switched off. It can go on again under Libraries in the admin panel.'); refreshSettings().catch(() => {}); }
+    } catch (err) { b.disabled = false; toast(err.message); }
+});
+// A notice that turns up while the app is open (or a reason RaveBSD stopped, after it restarted) also pops up once,
+// on whatever page is open. The ones there when the page first loads are only in the banners.
+let noticesSeen = null;
+function announceNotices() {
+    if (!isAdmin()) return;
+    const list = (app.status && app.status.notices) || [];
+    const key = n => n.kind === 'crash' ? n.id + '@' + n.at : n.id;
+    if (!noticesSeen) { noticesSeen = new Set(list.map(key)); return; }
+    const fresh = list.find(n => !noticesSeen.has(key(n)));
+    list.forEach(n => noticesSeen.add(key(n)));
+    // On the Shelf the list of untracked things is right there.
+    if (fresh && !(fresh.kind === 'space' && location.pathname === '/shelf')) toast(fresh.title, { action: { label: 'Show', href: fresh.href && fresh.kind !== 'source' && fresh.kind !== 'plugin' ? fresh.href : '/shelf' }, ms: 8000 });
 }
 export async function refreshSettings() { app.settings = await api('/api/settings'); emit('settings', app.settings); return app.settings; }
 // Public mode follows the settings, however they were refreshed.

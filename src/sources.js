@@ -38,6 +38,7 @@ import { refreshScrapers, scrapersFor, getScraper } from './scrapers.js';
 import { LONG_MS } from './qbtplugins.js';
 import { modeFrom } from './kinds.js';
 import { storedTorrent } from './torrentfile.js';
+import * as notices from './notices.js';
 
 const CORS = {
     'Access-Control-Allow-Origin':  '*',
@@ -1721,6 +1722,17 @@ export const setSearchGate = fn => { searchBlocked = fn; };
 // Sources whose real file link is found later through /resolve.
 // How each source did in its most recent search: ok, unavailable, error or timeout. Shown in Settings.
 export const sourceHealth = {};
+// A source that fails search after search gets a notice in the app (src/notices.js) with its last reason, so it can
+// be switched off or fixed; it is never switched off by itself, and the notice goes once it answers again.
+export const FAIL_NOTICE_AFTER = 3;
+const failStreak = {};
+export function noteOutcome(name, bad, reason) {
+    if (!bad) { if (failStreak[name]) { failStreak[name] = 0; notices.clear('source:' + name); } return; }
+    const n = failStreak[name] = (failStreak[name] || 0) + 1;
+    if (n >= FAIL_NOTICE_AFTER) notices.set('source:' + name, { kind: 'source', source: name, streak: n, text: reason || 'it gave no reason', href: '/admin#libraries' });
+}
+// A source switched off from its notice starts counting again from nothing.
+export const resetStreak = name => { failStreak[name] = 0; };
 export const RESOLVABLE = new Set(['Library Genesis', "Anna's Archive", 'RoyalLib', 'Internet Archive', 'AudiobookBay', 'AudiobooksBee']);
 // Drop-in scrapers with a resolve() find their file links later too.
 export const canResolve = r => RESOLVABLE.has(r.source) || !!(r._scraper && (getScraper(r._scraper) || {}).resolve);
@@ -1942,6 +1954,8 @@ async function runFullSearch(query, mode, resolveTopN, env, onProgress, opts) {
             sourceHealth[j.name] = { status, at: Date.now(), ms: Date.now() - started, ...(error ? { error } : {}) };
             // Every failure goes to the log with its reason (never the search words: those are not written down).
             if (status === 'error' || status === 'timeout') console.warn(`[search] ${labels[j.name] || j.name} (${mode}): ${status === 'timeout' ? 'ran out of time' : 'failed'}${error ? ': ' + error : ''}`);
+            // Out of time with nothing to show counts as a failure too; out of time with rows does not.
+            noteOutcome(j.name, status === 'error' || (status === 'timeout' && !count && !(got[j.name] || []).length), status === 'timeout' && !error ? 'ran out of time' : error);
             if (!streaming || finished) return;
             // A plugin stopped for time keeps the rows it showed.
             if (status !== 'timeout' || !got[j.name]) got[j.name] = norm(j.name, v);
@@ -1949,10 +1963,12 @@ async function runFullSearch(query, mode, resolveTopN, env, onProgress, opts) {
         };
         j.run.then(v => report(v, v.length, v.unavailable ? 'unavailable' : 'ok'), e => report([], 0, e && e.timeout ? 'timeout' : 'error', (e && e.message) || 'failed'));
         const limit = isSlow ? LONG_MS + 5e3 : SEARCH_DEADLINE_MS;
+        // A failed source was reported just above. Its rejection ends here: a promise that rejects while nothing
+        // waits on it yet (a plugin failing before the quick libraries have answered) would stop the whole server.
         return withDeadline(j.run, limit, null).then(v => {
             if (v === null) { report([], 0, 'timeout', `no answer in ${Math.round(limit / 1000)} s`); v = got[j.name] || []; }
             resolveSoon(j.name, v); return v;
-        });
+        }, () => got[j.name] || []);
     });
     const byName = {};
     // The quick sources first: the second try with title words below does not wait for the plugins.
