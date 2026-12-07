@@ -16,6 +16,7 @@ import { applyTemplate, singleFileAudiobook, numberedPath, tidyName, safeSegment
 import { getResult, resolveOne, zlibFileLink, freshLibgenLink, currentUA, canResolve } from './sources.js';
 import { kindOf, kindInfo, KINDS } from './kinds.js';
 import { storedTorrent, forgetTorrent } from './torrentfile.js';
+import { parseRelease } from './qbtplugins.js';
 import * as qbit from './qbit.js';
 import { vpnBlocks } from './vpn.js';
 import { listFiles, extractZip } from './zip.js';
@@ -178,6 +179,8 @@ export async function startDownload(resultId, clientId, me) {
         format: String(r.format || '').toLowerCase(), size: r.filesize || 0, source: r.source || '', pageUrl: r.pageUrl || r.downloadUrl || r.detailUrl || '',
         coverUrl: r.coverUrl || '', state: 'queued', progress: 0, bytes: 0, total: r.filesize || 0, speed: 0, peers: 0, createdAt: Date.now(),
         fp, owner: ownerOf(me), owners: visitor ? [me.vid] : [], ...(visitor ? { ip: me.ip || '' } : {}),
+        // A pasted magnet without a name (sources.js, pastedMagnet): named after the torrent once its metadata is in.
+        ...(r.untitled ? { untitled: true } : {}),
     };
     if (r.magnet) {
         if (!settings.qbit.enabled) throw new Error('qBittorrent is switched off in the admin panel');
@@ -416,6 +419,7 @@ function watchTorrents() {
                 delete j.qbitError;
                 if (!t) { if (Date.now() - (j.addedToQbit || 0) > 120e3) fail(j, 'qBittorrent lost this torrent'); continue; }
                 j.progress = Math.min(1, t.progress || 0); j.speed = t.dlspeed || 0; j.peers = (t.num_seeds || 0) + (t.num_leechs || 0);
+                nameFromTorrent(j, t);
                 j.total = t.size || t.total_size || j.total; j.bytes = Math.round(j.total * j.progress); j.eta = t.eta;
                 const vid = j.owner && j.owner.type === 'visitor' && (j.owners || [])[0];
                 if (vid && j.total > quota() - visitorUsage(vid, j)) { fail(j, `That would go over your space here (${mb(quota())} each)`); await releaseTorrent(j); continue; }
@@ -500,7 +504,18 @@ for (const j of shelf.jobs) if (j.how === 'qbit' && j.state === 'renaming') j.st
 for (const j of shelf.jobs) if (j.how === 'qbit' && j.state === 'queued') addToQbit(j);
 if (shelf.jobs.some(j => j.how === 'qbit' && j.state === 'downloading')) watchTorrents();
 
+// A download started from a magnet without a name takes the torrent's own name, as soon as qBittorrent knows it
+// (before that, qBittorrent calls the torrent by its hash).
+function nameFromTorrent(j, t) {
+    if (!j.untitled || !t || !t.name || /^[a-f0-9]{40}$/i.test(t.name)) return;
+    const { title, year } = parseRelease(t.name);
+    Object.assign(j, { title: title || t.name, year: year || j.year || '' });
+    delete j.untitled;
+    save();
+}
+
 async function finishTorrent(j, t) {
+    nameFromTorrent(j, t);
     const src = qbit.mapPath(t.content_path || path.join(t.save_path || '', t.name || ''));
     try {
         const st = await fsp.stat(src).catch(() => null);
