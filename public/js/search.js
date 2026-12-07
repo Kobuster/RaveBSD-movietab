@@ -97,7 +97,9 @@ function fromUrl() {
     const t = k => (p.get(k) || '').trim().slice(0, 300);
     const adv = { title: t('title'), author: t('author'), isbn: t('isbn').replace(/[\s-]/g, ''), lang: (p.get('lang') || '').slice(0, 20), from: (p.get('from') || '').replace(/\D/g, '').slice(0, 4), to: (p.get('to') || '').replace(/\D/g, '').slice(0, 4), formats };
     const hasAdv = formats.length || adv.lang || adv.from || adv.to || adv.title || adv.author || adv.isbn;
-    return { q: (p.get('q') || '').trim().slice(0, 300), mode: MODES.includes(p.get('mode')) ? p.get('mode') : 'ebooks', adv: hasAdv ? adv : null };
+    // A pasted magnet keeps its trackers (the server takes up to 8000 characters of one).
+    const q = (p.get('q') || '').trim();
+    return { q: q.slice(0, /^magnet:\?/i.test(q) ? 8000 : 300), mode: MODES.includes(p.get('mode')) ? p.get('mode') : 'ebooks', adv: hasAdv ? adv : null };
 }
 export function unmount() {
     document.removeEventListener('keydown', onDocKey);
@@ -128,7 +130,7 @@ function renderDiscover() {
             <div class="bar" id="bar">
               <div class="bar-ui" id="bar-ui">
                 ${phone ? '' : modeSwitch()}
-                <input type="text" id="q" placeholder="Search" aria-label="Search" autocomplete="off" spellcheck="false" enterkeyhint="search" value="${esc(S.q)}">
+                <input type="text" id="q" placeholder="Search or paste a magnet" aria-label="Search, or paste a magnet link" autocomplete="off" spellcheck="false" enterkeyhint="search" value="${esc(S.q)}">
                 ${phone ? '' : `<button type="button" class="advbtn" data-act="adv" aria-expanded="false" aria-controls="adv" aria-label="Advanced search">${icon('sliders')}</button>`}
                 ${phone ? goBtn(48, 22) : goBtn(56, 26)}
               </div>
@@ -564,6 +566,7 @@ function preloadCovers(list, onEach) {
     return Promise.all(Array.from({ length: Math.min(6, list.length) }, worker));
 }
 
+const magnetName = q => { try { return new URLSearchParams(q.slice(q.indexOf('?') + 1)).get('dn') || 'a pasted magnet'; } catch (e) { return 'a pasted magnet'; } };
 // Scroll so the "N results for" heading, the filters, the shelf and the card are in view. Phones stop with
 // the heading just below the view switcher. Desktop starts at the heading, scrolling further only as far
 // as the card's bottom needs. On phones the tab bar slides away on the way down.
@@ -741,8 +744,10 @@ function heading(list) {
     const n = mainCount(), total = S.sources.length, answered = S.answered.length;
     const qcol = QCOL[S.mode] || QCOL.ebooks;
     let title;
-    if (S.searching && !n) title = `Searching for <span class="serif" style="color:${qcol}">“${esc(S.q)}”</span>`;
-    else title = `${n} result${n === 1 ? '' : 's'} for <span class="serif" style="color:${qcol}">“${esc(S.q)}”</span>`;
+    // A pasted magnet is named by its own name (dn=), not shown as the whole link.
+    const shown = /^magnet:\?/i.test(S.q) ? magnetName(S.q) : S.q;
+    if (S.searching && !n) title = `Searching for <span class="serif" style="color:${qcol}">“${esc(shown)}”</span>`;
+    else title = `${n} result${n === 1 ? '' : 's'} for <span class="serif" style="color:${qcol}">“${esc(shown)}”</span>`;
     const pending = S.toResolve - S.resolved;
     const parts = [];
     const left = S.sources.filter(x => !S.answered.includes(x));

@@ -35,9 +35,9 @@
 import { browserGet, browserFetch, browserAvailable, verifyWindowOpen } from './browser.js';
 import { slumOrder } from './slum.js';
 import { refreshScrapers, scrapersFor, getScraper } from './scrapers.js';
-import { LONG_MS } from './qbtplugins.js';
+import { LONG_MS, parseRelease, formatOf } from './qbtplugins.js';
 import { modeFrom } from './kinds.js';
-import { storedTorrent } from './torrentfile.js';
+import { storedTorrent, hexHash } from './torrentfile.js';
 import * as notices from './notices.js';
 import { refusesExit, findExit, exitWords, canRotate } from './rotate.js';
 
@@ -1894,10 +1894,37 @@ export async function resolveOne(id) {
 const SEARCH_DEADLINE_MS = 30000;
 const RESOLVE_DEADLINE_MS = 30000;
 
+// A magnet link pasted into the search box, as a result of its own (or null when the text is not a usable magnet).
+// The title is read from its name (dn=) like a plugin's release name; a magnet without a name is "Unnamed torrent"
+// and takes the torrent's real name once qBittorrent has its metadata (jobs.js). Filed under the tab it was pasted in.
+export function pastedMagnet(query, mode) {
+    const q = String(query || '').trim();
+    if (!/^magnet:\?/i.test(q)) return null;
+    const hash = hexHash(q);
+    if (!hash) return null;
+    let p;
+    try { p = new URLSearchParams(q.slice(q.indexOf('?') + 1)); } catch (e) { return null; }
+    const name = String(p.get('dn') || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+    const { title, year } = name ? parseRelease(name) : { title: 'Unnamed torrent', year: '' };
+    return {
+        title, year, author: '', release: name && name !== title ? name : '',
+        magnet: q, infoHash: hash, filesize: Math.max(0, Number(p.get('xl')) || 0),
+        format: name ? formatOf(name, mode) : '', source: 'Pasted magnet', ...(name ? {} : { untitled: true }),
+    };
+}
+
 // onProgress is optional. The streaming route passes it and receives {sources:[names]} once, then
 // {done, count, status, results} each time a source finishes (results is the merged list so far).
 async function runFullSearch(query, mode, resolveTopN, env, onProgress, opts) {
     opts = opts || { formats: [], sources: [], yearFrom: 0, yearTo: 0 };
+    // A magnet pasted into the search box is not searched for: it is the one result.
+    const pasted = pastedMagnet(query, mode);
+    if (pasted) {
+        registerResult(pasted, mode); decorate(pasted);
+        const labels = { pasted: 'Pasted magnet' };
+        if (onProgress) onProgress({ sources: ['pasted'], labels, slow: [] });
+        return { results: [pasted], meta: { pasted: 1 }, labels };
+    }
     const started = Date.now();
     // Each source is a named job, so adding or skipping one never shifts positions.
     // With advanced search the user can pick sources, and unchosen ones never run.
@@ -2056,7 +2083,9 @@ export default {
         if (path === '/dl/zlib') return zlibDownload(url.searchParams.get('id') || '', url.searchParams.get('hash') || '');
 
         // q, or title and author given separately (advanced search / API callers)
-        const query = (url.searchParams.get('q') || [url.searchParams.get('title'), url.searchParams.get('author')].filter(Boolean).join(' ')).trim().slice(0, 300);
+        // A pasted magnet (search box) keeps its trackers, so it may be long; anything else is cut at 300 characters.
+        const rawQ = (url.searchParams.get('q') || [url.searchParams.get('title'), url.searchParams.get('author')].filter(Boolean).join(' ')).trim();
+        const query = rawQ.slice(0, /^magnet:\?/i.test(rawQ) ? 8000 : 300);
         const kindParam = url.searchParams.get('kind') || '', modeParam = url.searchParams.get('mode');
         const mode  = modeFrom(modeParam, kindParam);
         const opts  = parseOpts(url);
