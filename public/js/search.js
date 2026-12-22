@@ -6,7 +6,7 @@
 // becomes a progress pill driven by the server's job events.
 import { $, $$, esc, api, icon, prefs, isPhone, size, toast, hideToast, toastId, copy, saveToDevice, sfx, anim, trapTab,
     paletteFor, spineFor, coverPalette, genCover, shortTitle, mix, rgba, hash, chevron, clientId, privPath } from './ui.js';
-import { app, bus, go, setBg, drawNav, noticesHtml } from './app.js';
+import { app, bus, go, setBg, drawNav, noticesHtml, isAdmin, refreshStatus } from './app.js';
 import { tidyName } from './rename.js';
 import { KIND_LIST, kindInfo } from './kinds.js';
 
@@ -51,7 +51,7 @@ export async function mount(el, { path, state }) {
     listen('done', e => jobDone(e.detail));
     listen('failed', e => jobFailed(e.detail.job));
     listen('shelf', syncShelf);
-    listen('status', () => refreshResults());
+    listen('status', () => { drawExit(); refreshResults(); });
     syncJobs(app.jobs);
     root.addEventListener('click', onClick);
     root.addEventListener('change', onChange);
@@ -143,7 +143,7 @@ function renderDiscover() {
           </form>
         </div>
         ${phone ? advPanel(true) : ''}
-        ${genButton('dgen') ? `<div class="dgenrow">${genButton('dgen')}</div>` : ''}
+        ${genButton('dgen') || exitButton() ? `<div class="dgenrow">${genButton('dgen')}${exitButton()}</div>` : ''}
         <p class="derr err" id="derr" role="alert"></p>
     </div>`;
     $('#dform').addEventListener('submit', e => { e.preventDefault(); const q = $('#q').value.trim(); if (q) startSearch(q, null, true); else $('#q').focus(); });
@@ -205,6 +205,39 @@ function genButton(cls = '') {
     return `<div class="fseg gen ${cls}" role="group" aria-label="General torrent search"><button type="button" data-act="general" aria-pressed="${on}" title="${g.plugins} plugin${g.plugins === 1 ? '' : 's'} that only search all categories, in every tab">General torrent search · ${on ? 'on' : 'off'}</button></div>`;
 }
 
+// ── VPN exit ─────────────────────────────────────────────────────────────────
+// Where searches leave from, next to the switch above. A click moves to another random server (src/vpn.js), for a
+// library that refuses this one. Admins only, and only with "Send everything through Gluetun" on.
+let exitBusy = false;
+function exitButton() {
+    const v = (app.status && app.status.vpn) || {};
+    if (!isAdmin() || !v.enabled) return '';
+    const busy = exitBusy || v.switching, place = v.city || v.country;
+    const text = busy ? 'Switching server…' : v.up === false ? 'VPN down · try another server' : place ? `VPN · ${place}` : 'VPN · other server';
+    const title = busy ? 'Moving to another VPN server' : `${[v.city, v.country].filter(Boolean).join(', ')}${place ? '. ' : ''}Click for another random VPN server. It cuts running searches and torrents for a few seconds.`;
+    return `<div class="fseg exit${v.up === false && !busy ? ' down' : ''}" role="group" aria-label="VPN server"><button type="button" data-act="exit" title="${esc(title)}"${busy ? ' disabled' : ''}>${icon('shield', 16)}<span aria-live="polite">${esc(text)}</span>${busy ? '' : '<span aria-hidden="true">↻</span>'}</button></div>`;
+}
+// Discover is not redrawn while it is open, so its button is swapped in place; the results page redraws its own.
+function drawExit() {
+    const b = $('.dgenrow .exit'); if (!b) return;
+    const focus = b.contains(document.activeElement), html = exitButton();
+    if (b.outerHTML === html) return;
+    b.outerHTML = html;
+    if (focus) { const n = $('.dgenrow .exit button'); if (n) n.focus({ preventScroll: true }); }
+}
+async function newExit() {
+    if (exitBusy) return;
+    exitBusy = true; drawExit(); refreshResults();
+    let v = null, why = '';
+    try { v = await api('/api/vpn/switch', { method: 'POST' }); } catch (e) { why = e.message; }
+    exitBusy = false;
+    await refreshStatus();
+    drawExit(); refreshResults();
+    const again = location.pathname === '/results' && S.q ? { action: { label: 'Search again', onClick: () => startSearch(S.q, S.adv, false) }, ms: 8000 } : {};
+    if (v && v.up) toast(`Now on ${[v.city, v.country].filter(Boolean).join(', ') || 'another server'}`, again);
+    else toast(why ? 'Could not switch: ' + why : 'The new server did not come up. Try another one.', { ms: 7000 });
+}
+
 // ── Searching ────────────────────────────────────────────────────────────────
 function searchUrl(q, mode, adv) {
     const p = new URLSearchParams({ q, mode, stream: '1' });
@@ -244,7 +277,7 @@ async function startSearch(q, adv, fromDiscover) {
     resolveQueue.length = 0; abbQueue.length = 0;
     resetFilters();
     if (fromDiscover) toggleAdv(false);
-    const g = $('.dgenrow'); if (g) g.style.visibility = 'hidden'; // the switch steps aside while the bar animates
+    const g = $('.dgenrow'); if (g) g.style.visibility = 'hidden'; // the buttons step aside while the bar animates
     const flow = fromDiscover ? discoverFlow(seq) : null;
     app.lastResults = resultsUrl();
     if (!fromDiscover) { S.settleOnce = true; history.replaceState({ keepScroll: true }, '', app.lastResults); drawNav(); renderResults(); }
@@ -799,7 +832,7 @@ function filters(phone) {
     }
     if (view() === 'list') out += `<label class="fsel sort">SORT <span class="selwrap"><select data-act="sort" aria-label="Sort">${[['best', 'Best match'], ['size', 'Largest file'], ['new', 'Newest'], ['az', 'A to Z']].map(([v, t]) => `<option value="${v}"${f.sort === v ? ' selected' : ''}>${t.toUpperCase()}</option>`).join('')}</select>${chevron(14)}</span></label>`;
     else if (!phone) out += `<span class="key">${(audio ? ['magnet', 'direct', 'page'] : ['direct', 'page']).map(k => `<span><i style="background:${LINK[k].ring}"></i>${LINK[k].short || LINK[k].text}</span>`).join('')}</span>`;
-    out += genButton();
+    out += genButton() + exitButton();
     return `<div class="filters${phone ? ' hscroll' : ''}">${out}</div>`;
 }
 
@@ -1157,6 +1190,7 @@ function onClick(e) {
             $$('[data-act="general"]').forEach(b => { b.setAttribute('aria-pressed', generalOn()); b.textContent = `General torrent search · ${generalOn() ? 'on' : 'off'}`; });
             return;
         }
+        case 'exit': return newExit();
         case 'pick': return select(id);
         case 'dl': return download(id);
         case 'retry': return retry(id);
