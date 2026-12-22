@@ -1,6 +1,9 @@
 # VPN: everything RaveBSD and qBittorrent send out (searches, downloads, torrents, DNS) leaves through Mullvad, via Gluetun.
 # If the tunnel drops, Gluetun's firewall blocks their traffic instead of letting it out unprotected.
-# Secrets live in .env (WIREGUARD_PRIVATE_KEY, WIREGUARD_ADDRESSES, GLUETUN_API_KEY), never in this file.
+# The WireGuard key and address come from a file outside this folder, read again every time Gluetun starts (so at every
+# boot): VPN_CONF in .env is its path. It holds an [Interface] section with PrivateKey and Address and NOTHING else: with
+# the [Peer] part of a downloaded Mullvad file, Gluetun is tied to that one server and RaveBSD can't switch exits.
+# GLUETUN_API_KEY lives in .env. No secret ever goes in this file.
 services:
   gluetun:
     image: qmcgaw/gluetun
@@ -11,12 +14,13 @@ services:
     environment:
       VPN_SERVICE_PROVIDER: mullvad
       VPN_TYPE: wireguard
-      WIREGUARD_PRIVATE_KEY: ${WIREGUARD_PRIVATE_KEY:?set WIREGUARD_PRIVATE_KEY in .env}
-      WIREGUARD_ADDRESSES: ${WIREGUARD_ADDRESSES:?set WIREGUARD_ADDRESSES in .env}
       SERVER_COUNTRIES: ${VPN_COUNTRIES:-Sweden}
       # RaveBSD reads the tunnel's state from Gluetun's control server (admin panel, VPN tunnel).
       HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE: '{"auth":"apikey","apikey":"${GLUETUN_API_KEY:?set GLUETUN_API_KEY in .env}"}'
       TZ: Europe/Oslo
+    # Gluetun looks for /run/secrets/wg0.conf by itself.
+    secrets:
+      - wg0.conf
     # Both web pages are reached through Gluetun, only on this machine.
     ports:
       - "${PORT:-8080}:8080"
@@ -48,3 +52,7 @@ services:
         condition: service_started
         restart: true
     restart: unless-stopped
+
+secrets:
+  wg0.conf:
+    file: ${VPN_CONF:?set VPN_CONF in .env, the path of the WireGuard file}
