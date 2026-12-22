@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import { settings } from './config.js';
 
-export const vpn = { up: null, checkedAt: 0, ip: '', country: '', city: '', region: '', org: '', port: 0, error: '' };
+export const vpn = { up: null, checkedAt: 0, ip: '', country: '', city: '', region: '', org: '', port: 0, error: '', switching: false };
 let onChange = () => {};
 export const onVpnChange = fn => { onChange = fn; };
 
@@ -53,16 +53,36 @@ export async function checkVpn() {
         }
     }
     vpn.checkedAt = Date.now();
-    if (was !== vpn.up) onChange(vpn);
+    // A switch takes the tunnel down on purpose: nobody is told it dropped (switchExit tells if it stays down).
+    if (was !== vpn.up && !(vpn.switching && !vpn.up)) onChange(vpn);
     return vpn;
 }
 
-// Asks Gluetun for a new exit by restarting the VPN (it picks a server again from its own settings).
-export async function switchExit() {
-    await call('/v1/vpn/status', { method: 'PUT', body: JSON.stringify({ status: 'stopped' }) });
-    await call('/v1/vpn/status', { method: 'PUT', body: JSON.stringify({ status: 'running' }) });
-    await new Promise(r => setTimeout(r, 3000));
-    return checkVpn();
+// Asks Gluetun for a new exit by restarting the VPN: it picks a random server again from its own settings (the
+// countries in VPN_COUNTRIES). Resolves once the new exit is up, or after times.wait with vpn.up false. When the
+// same exit comes back, it tries once more. Two asking at the same time (two clicks, or rotate.js) share one switch.
+export const times = { first: 3000, poll: 1500, wait: 40e3 };
+let running = null;
+export function switchExit() {
+    return running || (running = doSwitch().finally(() => { running = null; }));
+}
+async function doSwitch() {
+    const before = vpn.ip, wasUp = vpn.up;
+    vpn.switching = true;
+    try {
+        for (let n = 0; n < 2; n++) {
+            await call('/v1/vpn/status', { method: 'PUT', body: JSON.stringify({ status: 'stopped' }) });
+            await call('/v1/vpn/status', { method: 'PUT', body: JSON.stringify({ status: 'running' }) });
+            await new Promise(r => setTimeout(r, times.first));
+            const until = Date.now() + times.wait;
+            while (!(await checkVpn()).up && Date.now() < until) await new Promise(r => setTimeout(r, times.poll));
+            if (!vpn.up || !before || vpn.ip !== before) break;
+        }
+        return vpn;
+    } finally {
+        vpn.switching = false;
+        if (wasUp !== false && vpn.up === false) onChange(vpn);
+    }
 }
 
 // Searches and downloads stop only when the owner asked for it and the tunnel is known to be down.

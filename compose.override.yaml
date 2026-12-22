@@ -4,6 +4,8 @@
 # boot): VPN_CONF in .env is its path. It holds an [Interface] section with PrivateKey and Address and NOTHING else: with
 # the [Peer] part of a downloaded Mullvad file, Gluetun is tied to that one server and RaveBSD can't switch exits.
 # GLUETUN_API_KEY lives in .env. No secret ever goes in this file.
+# Files: downloads and every shelf folder live under ./media, mounted as one folder, so a finished torrent is moved
+# onto the shelf by an instant rename instead of a copy (no torrent needs its size twice).
 services:
   gluetun:
     image: qmcgaw/gluetun
@@ -30,12 +32,29 @@ services:
   ravebsd:
     network_mode: "service:gluetun"
     ports: !reset []
+    volumes: !override
+      - ./data:/data:z
+      - ./media:/media:z
+      - ./scrapers:/scrapers:ro,z
+    environment:
+      BOOKS_DIR: /media/books
+      AUDIOBOOKS_DIR: /media/audiobooks
+      MOVIES_DIR: /media/movies
+      TV_DIR: /media/tv
+      ANIME_DIR: /media/anime
+      MUSIC_DIR: /media/music
+      GAMES_DIR: /media/games
+      SOFTWARE_DIR: /media/software
+      PICTURES_DIR: /media/pictures
+    # Starts once the tunnel is up (Gluetun's own health check), and again whenever compose restarts Gluetun.
     depends_on:
       gluetun:
-        condition: service_started
+        condition: service_healthy
         restart: true
 
   # Torrents for RaveBSD. It shares Gluetun's network with RaveBSD, so RaveBSD reaches it at http://localhost:8081.
+  # It must start after the tunnel is up: started before, it never uses the tunnel and finds no peers at all.
+  # It sees ./media/downloads as /downloads; RaveBSD sees the same folder as /media/downloads (admin panel, qBittorrent).
   qbittorrent:
     image: lscr.io/linuxserver/qbittorrent:latest
     network_mode: "service:gluetun"
@@ -44,12 +63,12 @@ services:
       PGID: ${PGID:-1000}
       TZ: Europe/Oslo
       WEBUI_PORT: 8081
-    volumes:
+    volumes: !override
       - ./qbittorrent:/config:z
-      - ${DOWNLOADS_PATH:-./downloads}:/downloads:z
+      - ./media/downloads:/downloads:z
     depends_on:
       gluetun:
-        condition: service_started
+        condition: service_healthy
         restart: true
     restart: unless-stopped
 

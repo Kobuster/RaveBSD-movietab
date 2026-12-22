@@ -150,7 +150,7 @@ async function status(me) {
     return {
         version: VERSION + (BUILD ? ' (' + BUILD + ')' : ''), mode: accessMode(),
         active: jobs.activeCount(me),
-        attention: needs.filter(l => !noticed.has(l.id)).length + told.length + (settings.vpn.enabled && settings.vpn.tellOnDrop && vpn.up === false ? 1 : 0),
+        attention: needs.filter(l => !noticed.has(l.id)).length + told.length + (settings.vpn.enabled && settings.vpn.tellOnDrop && vpn.up === false && !vpn.switching ? 1 : 0),
         needs: needs.map(l => ({ id: l.id, name: l.name, state: l.state })),
         notices: told,
         lowSpace: jobs.lowSpace,
@@ -429,7 +429,7 @@ async function api(req, res, url, me) {
         catch (e) { return send(res, 200, { ok: false, error: e.cause && e.cause.code ? 'Could not reach it' : e.message }); }
     }
     if (p === '/api/vpn/check' && m === 'POST') return send(res, 200, await checkVpn());
-    if (p === '/api/vpn/switch' && m === 'POST') { try { return send(res, 200, await switchExit()); } catch (e) { return fail(res, e, 502); } }
+    if (p === '/api/vpn/switch' && m === 'POST') { try { const v = await switchExit(); return send(res, 200, { ...v, switching: false }); } catch (e) { return fail(res, e, 502); } }
 
     if (p === '/api/downloads' && m === 'POST') {
         const b = await json(req);

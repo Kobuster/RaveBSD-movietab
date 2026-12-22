@@ -661,8 +661,16 @@ pre.code { margin: 0; padding: 14px 16px; border-radius: 14px; background: #0807
 .fseg.gen button { text-transform: uppercase; }
 .fseg.gen button[aria-pressed="true"] { background: var(--paper); color: var(--ink); }
 .fseg.gen button[aria-pressed="true"]:focus-visible { outline-color: var(--ink); }
-.dgenrow { position: absolute; left: 0; right: 0; top: calc(44dvh + 150px); display: flex; justify-content: center; }
+.dgenrow { position: absolute; left: 0; right: 0; top: calc(44dvh + 150px); display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; padding: 0 16px; pointer-events: none; }
+.dgenrow > * { pointer-events: auto; }
 .discover.phone .dgenrow { top: calc(44dvh + 170px); }
+
+/* VPN server button, next to it */
+.fseg.exit button { display: inline-flex; align-items: center; gap: 8px; }
+.fseg.exit button svg { color: var(--mint); }
+.fseg.exit button:hover:not(:disabled) { background: var(--card); }
+.fseg.exit button:disabled { opacity: 0.7; cursor: progress; }
+.fseg.exit.down button svg { color: var(--coral); }
 
 /* Notices (noticesHtml in app.js): a problem the server wants the admin to know about, with its buttons. */
 .banner.notice .ntext { display: block; margin-top: 4px; font-size: 14px; font-weight: 500; color: var(--text2); overflow-wrap: anywhere; }
