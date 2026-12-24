@@ -1,5 +1,6 @@
 // qBittorrent Web API (v2) client: log in, add a magnet with RaveBSD's category, read progress, remove.
 // The Web UI wants Referer/Origin to match its own address, so both are sent.
+import os from 'node:os';
 import { settings } from './config.js';
 
 let sid = '', sidFor = '';
@@ -110,6 +111,30 @@ export async function ensurePrefs() {
         await call('/api/v2/app/setPreferences', { form: { json: JSON.stringify({ preallocate_all: true, queueing_enabled: true, max_active_downloads: 1, dont_count_slow_torrents: true, slow_torrent_inactive_timer: 60 }) } });
         prefsDone = true;
     } catch (e) { console.warn('Could not set qBittorrent\'s preferences: ' + e.message); }
+}
+
+// Opens qBittorrent's sockets again on the tunnel as it is now (vpn.js onNewTunnel): it only does that when a setting
+// they depend on changes, so the port goes one up and back. An address it is pinned to that this machine no longer has
+// (a new WireGuard key brings a new one) is let go; the interface it is pinned to stays. RaveBSD and qBittorrent share
+// Gluetun's network, so the addresses here are the ones qBittorrent sees. Resolves false when qBittorrent is away.
+export const pause = { ms: 1500 };
+export async function rebind() {
+    if (!settings.qbit.enabled) return true;
+    try {
+        const set = o => call('/api/v2/app/setPreferences', { form: { json: JSON.stringify(o) } });
+        const p = await call('/api/v2/app/preferences');
+        const pinned = p.current_interface_address || '', own = Object.values(os.networkInterfaces()).flat().map(a => a.address);
+        const gone = pinned && !/^(0\.0\.0\.0|::)$/.test(pinned) && !own.includes(pinned);
+        if (gone) await set({ current_interface_address: '' });
+        const port = Number(p.listen_port) || 6881;
+        await set({ listen_port: port < 65535 ? port + 1 : port - 1 });
+        await new Promise(r => setTimeout(r, pause.ms));
+        await set({ listen_port: port });
+        await new Promise(r => setTimeout(r, pause.ms));
+        await call('/api/v2/torrents/reannounce', { form: { hashes: 'all' } }).catch(() => {});
+        console.warn('[vpn] qBittorrent moved to the current tunnel' + (gone ? ' (it was pinned to an address that is gone)' : ''));
+        return true;
+    } catch (e) { return false; }
 }
 
 export const removeTorrent = (hash, deleteFiles) =>

@@ -3,11 +3,32 @@
 // through Gluetun" is on, RaveBSD checks the tunnel every minute and, if it drops and "Stop if the tunnel
 // drops" is on, pauses searching and downloading until it is back.
 import fs from 'node:fs';
+import os from 'node:os';
 import { settings } from './config.js';
 
 export const vpn = { up: null, checkedAt: 0, ip: '', country: '', city: '', region: '', org: '', port: 0, error: '', switching: false };
 let onChange = () => {};
 export const onVpnChange = fn => { onChange = fn; };
+
+// Every reconnect of Gluetun (a switched exit, its own health check, a new key) makes a new tunnel device. A torrent
+// client keeps its sockets on the old one and finds no peers from then on, so whoever listens here is told about each
+// new tunnel, and once after RaveBSD starts. fn resolves false when it could not do its part: asked again next check.
+let onTunnel = async () => {};
+export const onNewTunnel = fn => { onTunnel = fn; };
+let toldTunnel = '', telling = false;
+function tunnelNow() {
+    const dev = Object.entries(os.networkInterfaces()).filter(([n]) => /^(tun|wg)/.test(n));
+    const idx = n => { try { return fs.readFileSync(`/sys/class/net/${n}/ifindex`, 'utf8').trim(); } catch (e) { return ''; } };
+    return [vpn.ip, ...dev.map(([n, a]) => `${n}#${idx(n)}=${a.map(x => x.address).join(',')}`)].join(' ');
+}
+async function tellTunnel() {
+    const now = tunnelNow();
+    if (telling || now === toldTunnel) return;
+    telling = true;
+    try { if (await onTunnel() !== false) toldTunnel = now; }
+    catch (e) { console.warn('[vpn] ' + e.message); }
+    finally { telling = false; }
+}
 
 async function call(p, init = {}) {
     const url = String(settings.vpn.controlUrl || '').replace(/\/+$/, '');
@@ -53,6 +74,7 @@ export async function checkVpn() {
         }
     }
     vpn.checkedAt = Date.now();
+    if (vpn.up) tellTunnel();
     // A switch takes the tunnel down on purpose: nobody is told it dropped (switchExit tells if it stays down).
     if (was !== vpn.up && !(vpn.switching && !vpn.up)) onChange(vpn);
     return vpn;
