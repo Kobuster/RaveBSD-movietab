@@ -46,6 +46,35 @@ assert.equal(vpn.up, false); assert.deepEqual(said.filter(x => x === false), [fa
 refuse = true;
 await assert.rejects(switchExit(), /refused the API key/); assert.equal(vpn.switching, false);
 console.log('a server that does not come up is told: ok');
+
+// qBittorrent is told about every new tunnel, asked again when it was away, and let go of an address that is gone.
+{
+    const { onNewTunnel } = await import('../src/vpn.js');
+    const { rebind, pause } = await import('../src/qbit.js');
+    const { settings } = await import('../src/config.js');
+    const later = () => new Promise(r => setTimeout(r, 60));
+    refuse = false; on = true; downFor = 0; i = 0; exits = ['4.4.4.4', '5.5.5.5'];
+    let told = 0, away = true; onNewTunnel(async () => { told++; return !away; });
+    await checkVpn(); await later(); assert.equal(told, 1, 'told about the first tunnel');
+    away = false; await checkVpn(); await later(); assert.equal(told, 2, 'asked again when qBittorrent was away');
+    await checkVpn(); await later(); assert.equal(told, 2, 'the same tunnel is not told twice');
+    await switchExit(); await later(); assert.equal(told, 3, 'a new exit is a new tunnel');
+
+    const sets = []; let addr = '10.99.0.1';
+    const qb = http.createServer((req, res) => { let b = ''; req.on('data', d => { b += d; }); req.on('end', () => {
+        if (req.url.endsWith('/preferences')) return res.end(JSON.stringify({ listen_port: 6881, current_interface_address: addr }));
+        if (req.url.endsWith('/setPreferences')) sets.push(JSON.parse(new URLSearchParams(b).get('json')));
+        res.end('Ok.'); }); });
+    await new Promise(r => qb.listen(0, '127.0.0.1', r));
+    Object.assign(settings.qbit, { enabled: true, url: `http://127.0.0.1:${qb.address().port}` }); pause.ms = 1;
+    assert.equal(await rebind(), true);
+    assert.deepEqual(sets, [{ current_interface_address: '' }, { listen_port: 6882 }, { listen_port: 6881 }]);
+    sets.length = 0; addr = '127.0.0.1'; await rebind();
+    assert.deepEqual(sets, [{ listen_port: 6882 }, { listen_port: 6881 }], 'an address that exists stays pinned');
+    qb.close(); qb.closeAllConnections();
+    assert.equal(await rebind(), false, 'qBittorrent away');
+    console.log('qBittorrent follows the tunnel: ok');
+}
 server.close(); server.closeAllConnections();
 fs.rmSync(dir, { recursive: true, force: true });
 process.exit(0);

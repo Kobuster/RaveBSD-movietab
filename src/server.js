@@ -26,7 +26,7 @@ import { DATA, settings, saveSettings, patchSettings, publicSettings, isPublic, 
 import * as auth from './auth.js';
 import * as jobs from './jobs.js';
 import * as qbit from './qbit.js';
-import { vpn, checkVpn, switchExit, vpnBlocks, onVpnChange } from './vpn.js';
+import { vpn, checkVpn, switchExit, vpnBlocks, onVpnChange, onNewTunnel } from './vpn.js';
 import { zipFolder, zipSize } from './zip.js';
 import { refreshSlum, slumSummary } from './slum.js';
 import { fetchPublic, readCapped } from './netguard.js';
@@ -276,6 +276,8 @@ process.on('unhandledRejection', e => { console.error('An error went unhandled (
 process.on('uncaughtException', e => { console.error(e); try { notices.problem(e, true); } catch (x) { /* nothing more to do */ } process.exit(1); });
 // Downloads queued while the tunnel was down start once it is back.
 onVpnChange(v => { jobs.events.emit('event', { type: 'vpn', up: v.up, error: v.error }); jobs.pump(); });
+// qBittorrent follows every new tunnel, or it finds no peers after a reconnect.
+onNewTunnel(() => qbit.rebind());
 setInterval(() => { dropStale(); for (const c of clients.keys()) c.write(': ping\n\n'); }, 25e3).unref();
 
 // What a non-admin's page may know of the settings: how searching and saving behave, never folders,
